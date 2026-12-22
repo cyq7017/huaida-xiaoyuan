@@ -1,0 +1,27 @@
+# Compiled & build artifacts
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+*.apk
+*.ap_
+*.aab
+*.dex
+*.class
+
+# Local reverse-engineering / device dumps / scratch traces
+recon/
+/*.xml
+*.db
+*.txt
+*.log
+*.png
+*.jpg
+!android/app/src/main/res/**/*.png
+!android/app/src/main/res/**/*.jpg
+
+# IDE & OS
+.idea/
+*.iml
+.DS_Store
+Thumbs.db

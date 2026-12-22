@@ -1,0 +1,8 @@
+<resources>
+    <string name="app_name">淮工校园</string>
+    <string name="tab_today">今日</string>
+    <string name="tab_schedule">课表</string>
+    <string name="tab_campus">校园</string>
+    <string name="tab_portal">官网</string>
+    <string name="tab_settings">设置</string>
+</resources>
