@@ -68,6 +68,7 @@ class MainActivity : AppCompatActivity() {
         private const val EDU_MAIN_URL =
             "https://vpn.hau.edu.cn/http/webvpn16c80c43017669b6434a4cf8bb21e7ba/jsxsd/framework/xsMain.jsp"
         private const val MORNING_RUN_URL = "https://msign.hau.edu.cn/caslogin.asp"
+        private const val GITHUB_REPO_URL = "https://github.com/cyq7017/huaida-xiaoyuan"
         private const val PREF_NAME = "hygxy_session"
     }
 
@@ -238,6 +239,7 @@ class MainActivity : AppCompatActivity() {
         setupTodayAndSchedule()
         setupCampusActions()
         setupThemeSettings()
+        setupAboutSettings()
         setupAccountSettings()
         setupReminderSettings()
         setupWizardActions()
@@ -322,7 +324,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun showPrivacyDisclaimerDialog() {
+    private fun showPrivacyDisclaimerDialog(readOnly: Boolean = false) {
         privacyCountdownTimer?.cancel()
         val density = resources.displayMetrics.density
         val primary = AppThemePalette.fromId(prefs.getString("themeId", AppThemePalette.SKY_BLUE.id)).primaryColor
@@ -376,29 +378,13 @@ class MainActivity : AppCompatActivity() {
 
         val dlg = AlertDialog.Builder(this).setView(card).create()
         dlg.window?.setBackgroundDrawableResource(android.R.color.transparent)
-        dlg.setCancelable(false)
-        dlg.setCanceledOnTouchOutside(false)
+        dlg.setCancelable(readOnly)
+        dlg.setCanceledOnTouchOutside(readOnly)
 
         val btnRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.END
             setPadding(0, (16 * density).toInt(), 0, 0)
-        }
-        val btnExit = TextView(this).apply {
-            text = "不同意并退出"
-            textSize = 13f
-            gravity = Gravity.CENTER
-            background = ContextCompat.getDrawable(this@MainActivity, R.drawable.bg_pill)
-            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_sub))
-            setPadding((16 * density).toInt(), (10 * density).toInt(), (16 * density).toInt(), (10 * density).toInt())
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                marginEnd = (10 * density).toInt()
-            }
-            setOnClickListener {
-                privacyCountdownTimer?.cancel()
-                dlg.dismiss()
-                finishAffinity()
-            }
         }
         val disabledBg = GradientDrawable().apply {
             setColor(ColorUtils.setAlphaComponent(primary, 96))
@@ -408,41 +394,65 @@ class MainActivity : AppCompatActivity() {
             setColor(primary)
             cornerRadius = 14f * density
         }
+        if (!readOnly) {
+            val btnExit = TextView(this).apply {
+                text = "不同意并退出"
+                textSize = 13f
+                gravity = Gravity.CENTER
+                background = ContextCompat.getDrawable(this@MainActivity, R.drawable.bg_pill)
+                setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_sub))
+                setPadding((16 * density).toInt(), (10 * density).toInt(), (16 * density).toInt(), (10 * density).toInt())
+                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                    marginEnd = (10 * density).toInt()
+                }
+                setOnClickListener {
+                    privacyCountdownTimer?.cancel()
+                    dlg.dismiss()
+                    finishAffinity()
+                }
+            }
+            btnRow.addView(btnExit)
+        }
         val btnAgree = TextView(this).apply {
-            text = "我已同意 (5s)"
+            text = if (readOnly) "我知道了" else "我已同意 (5s)"
             textSize = 13f
             setTypeface(null, Typeface.BOLD)
             gravity = Gravity.CENTER
             setTextColor(Color.WHITE)
-            background = disabledBg
-            isEnabled = false
-            isClickable = false
+            background = if (readOnly) enabledBg else disabledBg
+            isEnabled = readOnly
+            isClickable = readOnly
             setPadding((20 * density).toInt(), (10 * density).toInt(), (20 * density).toInt(), (10 * density).toInt())
         }
-        btnRow.addView(btnExit)
         btnRow.addView(btnAgree)
         card.addView(btnRow)
 
-        privacyCountdownTimer = object : CountDownTimer(5000L, 1000L) {
-            override fun onTick(millisUntilFinished: Long) {
-                val sec = ((millisUntilFinished + 999L) / 1000L).toInt().coerceAtLeast(1)
-                btnAgree.text = "我已同意 (${sec}s)"
-            }
+        if (!readOnly) {
+            privacyCountdownTimer = object : CountDownTimer(5000L, 1000L) {
+                override fun onTick(millisUntilFinished: Long) {
+                    val sec = ((millisUntilFinished + 999L) / 1000L).toInt().coerceAtLeast(1)
+                    btnAgree.text = "我已同意 (${sec}s)"
+                }
 
-            override fun onFinish() {
-                btnAgree.text = "我已同意"
-                btnAgree.isEnabled = true
-                btnAgree.isClickable = true
-                btnAgree.background = enabledBg
-            }
-        }.start()
+                override fun onFinish() {
+                    btnAgree.text = "我已同意"
+                    btnAgree.isEnabled = true
+                    btnAgree.isClickable = true
+                    btnAgree.background = enabledBg
+                }
+            }.start()
+        }
 
         btnAgree.setOnClickListener {
             if (!btnAgree.isEnabled) return@setOnClickListener
             privacyCountdownTimer?.cancel()
-            prefs.edit().putBoolean("privacy_accepted", true).apply()
+            if (!readOnly) {
+                prefs.edit().putBoolean("privacy_accepted", true).apply()
+            }
             dlg.dismiss()
-            proceedAfterPrivacyAccepted()
+            if (!readOnly) {
+                proceedAfterPrivacyAccepted()
+            }
         }
         dlg.setOnDismissListener {
             privacyCountdownTimer?.cancel()
@@ -515,13 +525,7 @@ class MainActivity : AppCompatActivity() {
                 binding.webCampus.onPause()
                 binding.btnWebSwitchEngine.text = "切到电费"
                 binding.btnWebGrabSchedule.visibility = View.VISIBLE
-                binding.tvWebTitle.text = "淮安大学 · 教务系统"
-                val curUrl = binding.webPortal.url.orEmpty()
-                if (curUrl.isBlank() || curUrl == "about:blank" || lastPortalLoadWasHeadless) {
-                    ensureBrowserLoaded(false)
-                } else {
-                    binding.webPortal.reload()
-                }
+                loadEduStudentHome(forceLoad = true)
             } else {
                 if (browserShowCampus) {
                     binding.webCampus.onResume()
@@ -609,6 +613,28 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun resolveEduStudentHomeUrl(): String {
+        val savedEdu = prefs.getString("url_edu_home", "").orEmpty()
+        return when {
+            savedEdu.endsWith("xsMain.jsp") -> savedEdu
+            prefs.getBoolean("portal_logged", false) -> EDU_MAIN_URL
+            else -> PORTAL_URL
+        }
+    }
+
+    private fun loadEduStudentHome(forceLoad: Boolean) {
+        lastPortalLoadWasHeadless = false
+        binding.tvWebTitle.text = "淮安大学 · 教务系统"
+        val entryUrl = resolveEduStudentHomeUrl()
+        if (entryUrl == PORTAL_URL) {
+            pendingPortalClickText = "教务系统"
+        }
+        val u = binding.webPortal.url.orEmpty()
+        if (forceLoad || u.isBlank() || u == "about:blank") {
+            binding.webPortal.loadUrl(entryUrl)
+        }
+    }
+
     private fun ensureBrowserLoaded(campusMode: Boolean) {
         if (campusMode) {
             val u = binding.webCampus.url.orEmpty()
@@ -619,16 +645,7 @@ class MainActivity : AppCompatActivity() {
         } else {
             val u = binding.webPortal.url.orEmpty()
             if (u.isBlank() || u == "about:blank" || lastPortalLoadWasHeadless) {
-                lastPortalLoadWasHeadless = false
-                binding.tvWebTitle.text = "淮安大学 · 教务系统"
-                val savedEdu = prefs.getString("url_edu_home", "").orEmpty()
-                val entryUrl = when {
-                    savedEdu.contains("xsMain") || savedEdu.contains("jsxsd") -> savedEdu
-                    prefs.getBoolean("portal_logged", false) -> EDU_MAIN_URL
-                    else -> PORTAL_URL
-                }
-                if (entryUrl == PORTAL_URL) pendingPortalClickText = "教务系统"
-                binding.webPortal.loadUrl(entryUrl)
+                loadEduStudentHome(forceLoad = true)
             }
         }
     }
@@ -1140,6 +1157,33 @@ class MainActivity : AppCompatActivity() {
                             extractMorningRunIfReady(url)
                             extractEduInfoIfReady(url)
                             injectEcardRechargeHookIfNeeded(url)
+                            if (currentTab == R.id.nav_portal) {
+                                if (!prefs.getBoolean("morning_run_manual_logged", false) &&
+                                    (url.contains("msign", ignoreCase = true) || url.contains("caslogin", ignoreCase = true)) &&
+                                    !url.contains("ServiceCenter", ignoreCase = true)
+                                ) {
+                                    view?.evaluateJavascript(
+                                        "(function(){var t=(document.body&&document.body.innerText)||'';return (t.indexOf('晨跑')!==-1||t.indexOf('当日签到')!==-1||t.indexOf('课外活动')!==-1)&&t.indexOf('统一身份认证')===-1;})();"
+                                    ) { ok ->
+                                        if (ok == "true") {
+                                            prefs.edit().putBoolean("morning_run_manual_logged", true).apply()
+                                            Toast.makeText(this@MainActivity, "已完成「阳光晨跑」官网首次登录，可返回校园查看", Toast.LENGTH_SHORT).show()
+                                        }
+                                    }
+                                }
+                                if (!prefs.getBoolean("edu_manual_logged", false) &&
+                                    (url.contains("jsxsd") || url.contains("xsMain"))
+                                ) {
+                                    view?.evaluateJavascript(
+                                        "(function(){var t=(document.body&&document.body.innerText)||'';return (t.indexOf('学生')!==-1||t.indexOf('教学一体化')!==-1||t.indexOf('课表')!==-1||t.indexOf('考试')!==-1||document.querySelectorAll('frame,iframe').length>0)&&t.indexOf('统一身份认证')===-1;})();"
+                                    ) { ok ->
+                                        if (ok == "true") {
+                                            prefs.edit().putBoolean("edu_manual_logged", true).apply()
+                                            Toast.makeText(this@MainActivity, "已完成「教务系统」官网首次登录，可正常同步课表与考试", Toast.LENGTH_SHORT).show()
+                                        }
+                                    }
+                                }
+                            }
                         }
                         probePortalLinks(url)
                         tryPendingPortalClick(url)
@@ -3854,6 +3898,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun syncScheduleHeadless(force: Boolean = false, silent: Boolean = false) {
+        if (!ensureEduManualLogin(silent = silent)) return
         if (!force && isSyncedThisWeek("schedule") && ScheduleManager.getCourses(this).isNotEmpty()) {
             if (!silent) Toast.makeText(this, "本周课表已同步，如需更新请手动抓取", Toast.LENGTH_SHORT).show()
             return
@@ -3953,6 +3998,40 @@ class MainActivity : AppCompatActivity() {
                 syncScheduleHeadless(force = false, silent = true)
             }
         }, 350L)
+    }
+
+    private fun goToPortalForManualLogin(targetName: String) {
+        pendingPortalClickText = null
+        pendingEcardSubText = null
+        showBrowserTab(campusMode = false, targetUrl = PORTAL_URL, title = "官网 · 请手动登录「$targetName」")
+        Toast.makeText(this, "请在官网页面手动登录并点击进入一次「$targetName」", Toast.LENGTH_LONG).show()
+    }
+
+    private fun ensureMorningRunManualLogin(): Boolean {
+        if (prefs.getBoolean("morning_run_manual_logged", false)) return true
+        showRoundedMessageDialog(
+            title = "请在官网手动登录阳光晨跑",
+            message = "第一次使用阳光晨跑与课外活动功能前，请先前往「官网」手动登录并点击进入一次「阳光晨跑」，完成首次登录后即可正常查看与同步数据。",
+            posText = "去官网登录",
+            negText = "稍后再说"
+        ) {
+            goToPortalForManualLogin("阳光晨跑")
+        }
+        return false
+    }
+
+    private fun ensureEduManualLogin(silent: Boolean = false): Boolean {
+        if (prefs.getBoolean("edu_manual_logged", false)) return true
+        if (silent) return false
+        showRoundedMessageDialog(
+            title = "请在官网手动登录教务系统",
+            message = "第一次使用教务系统（学期课表、考试通知）前，请先前往「官网」手动登录并点击进入一次「教务系统」，完成首次登录后即可正常自动同步数据。",
+            posText = "去官网登录",
+            negText = "稍后再说"
+        ) {
+            goToPortalForManualLogin("教务系统")
+        }
+        return false
     }
 
     private fun activateHeadlessWeb(isCampus: Boolean) {
@@ -4222,6 +4301,7 @@ class MainActivity : AppCompatActivity() {
     // ==================== 教务中心原生前端（课表·考试·选课，当天只同步一次） ====================
 
     private fun openEduNativePage(autoSyncKind: String?) {
+        if (!ensureEduManualLogin(silent = false)) return
         showCampusSubPage(4)
         if (binding.bottomNav.selectedItemId != R.id.nav_campus) {
             preserveCampusSubPageOnce = true
@@ -4244,6 +4324,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun syncEduCenterHeadless(targetKind: String, force: Boolean, silent: Boolean = false) {
+        if (!ensureEduManualLogin(silent = silent)) {
+            maybeRunPendingScheduleAfterEdu()
+            return
+        }
         if (!force && isSyncedToday("edu") && prefs.getString("edu_exams_text", "").orEmpty().isNotEmpty()) {
             refreshEduCenterUiFromPrefs()
             maybeRunPendingScheduleAfterEdu()
@@ -4433,6 +4517,7 @@ class MainActivity : AppCompatActivity() {
     // ==================== 阳光晨跑 & 课外活动原生页 ====================
 
     private fun openMorningRunNativePage(autoSync: Boolean) {
+        if (!ensureMorningRunManualLogin()) return
         showCampusSubPage(3)
         if (binding.bottomNav.selectedItemId != R.id.nav_campus) {
             preserveCampusSubPageOnce = true
@@ -4809,6 +4894,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun syncMorningRunHeadless(force: Boolean) {
+        if (!ensureMorningRunManualLogin()) return
         morningRunAuthRetried = false
         if (!force && isSyncedToday("morning_run") && prefs.getString("run_req_text", "").orEmpty().isNotEmpty()
             && !prefs.getString("run_req_text", "").orEmpty().contains("学生首页")
@@ -5695,6 +5781,8 @@ class MainActivity : AppCompatActivity() {
             .remove("edu_exams_text")
             .remove("sync_date_edu")
             .remove("sync_week_schedule")
+            .remove("morning_run_manual_logged")
+            .remove("edu_manual_logged")
             .apply()
         ScheduleManager.clearCourses(this)
         renderSavedAccounts()
@@ -5798,6 +5886,36 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun setupAboutSettings() {
+        val verText = try {
+            @Suppress("DEPRECATION")
+            val pi = packageManager.getPackageInfo(packageName, 0)
+            val code = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) pi.longVersionCode else pi.versionCode.toLong()
+            "当前版本：v${pi.versionName ?: "3.0.1"} (Build $code)"
+        } catch (_: Exception) {
+            "当前版本：v3.0.1"
+        }
+        binding.tvAboutVersion.text = verText
+        binding.tvAboutGithub.text = "GitHub 开源地址：$GITHUB_REPO_URL"
+        binding.btnAboutOpenGithub.setOnClickListener {
+            try {
+                startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, Uri.parse(GITHUB_REPO_URL)).apply {
+                    addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                })
+            } catch (_: Exception) {
+                Toast.makeText(this, "未找到可用浏览器，请先复制地址打开", Toast.LENGTH_SHORT).show()
+            }
+        }
+        binding.btnAboutCopyGithub.setOnClickListener {
+            val cb = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+            cb.setPrimaryClip(android.content.ClipData.newPlainText("GitHub", GITHUB_REPO_URL))
+            Toast.makeText(this, "已复制 GitHub 仓库地址", Toast.LENGTH_SHORT).show()
+        }
+        binding.btnAboutViewSecurity.setOnClickListener {
+            showPrivacyDisclaimerDialog(readOnly = true)
+        }
+    }
+
     // ==================== 主题设置 ====================
 
     private fun setupThemeSettings() {
@@ -5865,6 +5983,9 @@ class MainActivity : AppCompatActivity() {
         binding.btnElecSetup.setTextColor(palette.primaryColor)
         binding.btnEcardRecords.setTextColor(palette.primaryColor)
         binding.btnCustomizeBubbles.setTextColor(palette.primaryColor)
+        binding.btnAboutOpenGithub.setTextColor(palette.primaryColor)
+        binding.btnAboutCopyGithub.setTextColor(palette.primaryColor)
+        binding.btnAboutViewSecurity.setTextColor(palette.primaryColor)
         binding.progressBar.progressTintList = ColorStateList.valueOf(palette.primaryColor)
         updateCampusChipsUi()
         binding.bottomNav.setAccentColor(palette.primaryColor)
