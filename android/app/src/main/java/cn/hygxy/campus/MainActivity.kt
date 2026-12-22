@@ -518,6 +518,7 @@ class MainActivity : AppCompatActivity() {
             val fromNavClick = !skipPortalNavRefreshOnce
             skipPortalNavRefreshOnce = false
             if (fromNavClick) {
+                clearBackgroundPortalAutomationForManualBrowse()
                 browserShowCampus = false
                 binding.webPortal.visibility = View.VISIBLE
                 binding.webCampus.visibility = View.GONE
@@ -525,7 +526,7 @@ class MainActivity : AppCompatActivity() {
                 binding.webCampus.onPause()
                 binding.btnWebSwitchEngine.text = "切到电费"
                 binding.btnWebGrabSchedule.visibility = View.VISIBLE
-                loadEduStudentHome(forceLoad = true)
+                loadPortalStudentHome(forceLoad = true)
             } else {
                 if (browserShowCampus) {
                     binding.webCampus.onResume()
@@ -594,7 +595,7 @@ class MainActivity : AppCompatActivity() {
         }
         binding.btnWebSwitchEngine.text = if (campusMode) "切到官网" else "切到电费"
         binding.btnWebGrabSchedule.visibility = if (campusMode) View.GONE else View.VISIBLE
-        binding.tvWebTitle.text = title ?: if (campusMode) "电费充值" else "淮安大学 · 教务系统"
+        binding.tvWebTitle.text = title ?: if (campusMode) "电费充值" else "淮安大学 · 官网"
         if (!targetUrl.isNullOrBlank()) {
             if (campusMode) {
                 binding.webCampus.loadUrl(targetUrl)
@@ -613,25 +614,26 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun resolveEduStudentHomeUrl(): String {
-        val savedEdu = prefs.getString("url_edu_home", "").orEmpty()
-        return when {
-            savedEdu.endsWith("xsMain.jsp") -> savedEdu
-            prefs.getBoolean("portal_logged", false) -> EDU_MAIN_URL
-            else -> PORTAL_URL
-        }
+    private fun clearBackgroundPortalAutomationForManualBrowse() {
+        pendingPortalClickText = null
+        pendingEcardSubText = null
+        eduDataAutoSync = false
+        headlessScheduleSync = false
+        headlessScheduleSyncSilent = false
+        headlessEcardSync = false
+        morningRunAutoSync = false
+        pendingScheduleAfterEdu = false
+        binding.webPortal.removeCallbacks(eduSyncTimeoutRunnable)
+        binding.webPortal.removeCallbacks(scheduleSyncTimeoutRunnable)
+        binding.webPortal.removeCallbacks(ecardSyncTimeoutRunnable)
     }
 
-    private fun loadEduStudentHome(forceLoad: Boolean) {
+    private fun loadPortalStudentHome(forceLoad: Boolean) {
         lastPortalLoadWasHeadless = false
-        binding.tvWebTitle.text = "淮安大学 · 教务系统"
-        val entryUrl = resolveEduStudentHomeUrl()
-        if (entryUrl == PORTAL_URL) {
-            pendingPortalClickText = "教务系统"
-        }
+        binding.tvWebTitle.text = "淮安大学 · 官网"
         val u = binding.webPortal.url.orEmpty()
         if (forceLoad || u.isBlank() || u == "about:blank") {
-            binding.webPortal.loadUrl(entryUrl)
+            binding.webPortal.loadUrl(PORTAL_URL)
         }
     }
 
@@ -645,7 +647,7 @@ class MainActivity : AppCompatActivity() {
         } else {
             val u = binding.webPortal.url.orEmpty()
             if (u.isBlank() || u == "about:blank" || lastPortalLoadWasHeadless) {
-                loadEduStudentHome(forceLoad = true)
+                loadPortalStudentHome(forceLoad = true)
             }
         }
     }
@@ -4001,8 +4003,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun goToPortalForManualLogin(targetName: String) {
-        pendingPortalClickText = null
-        pendingEcardSubText = null
+        clearBackgroundPortalAutomationForManualBrowse()
         showBrowserTab(campusMode = false, targetUrl = PORTAL_URL, title = "官网 · 请手动登录「$targetName」")
         Toast.makeText(this, "请在官网页面手动登录并点击进入一次「$targetName」", Toast.LENGTH_LONG).show()
     }
@@ -4376,7 +4377,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun extractEduInfoIfReady(url: String, retryCount: Int = 0) {
-        if (!eduDataAutoSync && !url.contains("xsks") && !url.contains("xsMain") && !url.contains("jsxsd")) return
+        if (!eduDataAutoSync) return
         if (retryCount > 24) {
             eduDataAutoSync = false
             binding.webPortal.removeCallbacks(eduSyncTimeoutRunnable)
