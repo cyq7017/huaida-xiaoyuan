@@ -10,7 +10,7 @@ import java.security.MessageDigest
 import kotlin.random.Random
 
 /**
- * 淮阴工学院掌上校园 (上联科技) 网关接口客户端。
+ * 淮安大学电费充值 (上联科技) 网关接口客户端。
  * 签名算法与请求头来自本地逆向结果：
  * token = md5("hgf434h767s3r56f" + md5(rand.takeLast(6) + md5(body)))
  * 关键鉴权：必须同时携带 sessionToken 请求头和 hygxy.mp.sinojy.cn 的 HttpOnly SESSION Cookie。

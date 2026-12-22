@@ -56,7 +56,8 @@ class CourseReminderReceiver : BroadcastReceiver() {
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
 
-            val largeBmp = BitmapFactory.decodeResource(context.resources, R.mipmap.ic_launcher)
+            val largeBmp = BitmapFactory.decodeResource(context.resources, R.drawable.ic_nav_center_emblem)
+                ?: BitmapFactory.decodeResource(context.resources, R.mipmap.ic_launcher)
             val notification = NotificationCompat.Builder(context, CHANNEL_ID)
                 .setSmallIcon(R.drawable.ic_notify_small)
                 .setColor(android.graphics.Color.parseColor("#2563EB"))

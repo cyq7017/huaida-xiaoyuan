@@ -11,7 +11,6 @@ import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.Paint
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
@@ -75,8 +74,8 @@ class MainActivity : AppCompatActivity() {
     private var currentTab = R.id.nav_today
     private var browserShowCampus = false
     private var currentWeek = 15
-    private var wizardStep = 0 // 0=关闭, 1=官网登录, 2=掌上登录
-    private var campusSubPage = 0 // 0=一级三气泡, 1=电费, 2=一卡通, 3=阳光晨跑·课外活动, 4=教务中心
+    private var wizardStep = 0 // 0=关闭, 1=官网登录, 2=电费充值登录
+    private var campusSubPage = 0 // 0=一级四气泡, 1=电费, 2=一卡通, 3=阳光晨跑·课外活动, 4=教务中心, 5=快递取件
     private var pendingPortalClickText: String? = null
     private var pendingEcardSubText: String? = null
     private var pendingEcardRechargeAmt: String? = null
@@ -84,6 +83,7 @@ class MainActivity : AppCompatActivity() {
     private var eduDataAutoSync = false
     private var headlessCampusActive = false
     private var headlessPortalActive = false
+    private var lastPortalLoadWasHeadless = false
     private var lastPortalTokenSyncMs = 0L
     private var lastEcardApiSyncMs = 0L
     private var eduExamFormalCache = ""
@@ -100,6 +100,42 @@ class MainActivity : AppCompatActivity() {
     private var lastAutoScheduleSyncMs = 0L
     private var lastCasAutoSubmitMs = 0L
     private var lastDeviceInfo: JSONObject? = null
+    private var campusLoginVerifying = false
+    private var campusLoginVerifyElecAfter = false
+    private var campusNeedResetBeforeVerify = false
+    private var campusLoginDeadlineMs = 0L
+    private var campusLoginErrorShown = false
+    private val campusLoginVerifyRunnable = Runnable { advanceCampusLoginVerify() }
+    private var portalLoginVerifying = false
+    private var portalLoginSubmitted = false
+    private var portalLoginErrorShown = false
+    private val portalLoginTimeoutRunnable = Runnable {
+        if (portalLoginVerifying) {
+            portalLoginVerifying = false
+            portalLoginSubmitted = false
+            releaseHeadlessWeb(isCampus = false)
+            Toast.makeText(this, "官网登录验证超时，请核对学号密码后重试", Toast.LENGTH_LONG).show()
+        }
+    }
+    private var headlessScheduleSync = false
+    private val scheduleSyncTimeoutRunnable = Runnable {
+        if (headlessScheduleSync) {
+            headlessScheduleSync = false
+            releaseHeadlessWeb(isCampus = false)
+            Toast.makeText(this, "后台同步课表超时，请确认官网账号已登录", Toast.LENGTH_LONG).show()
+        }
+    }
+    private var headlessEcardSync = false
+    private val ecardSyncTimeoutRunnable = Runnable {
+        if (headlessEcardSync) {
+            headlessEcardSync = false
+            releaseHeadlessWeb(isCampus = false)
+            Toast.makeText(this, "后台同步校园卡超时，请确认官网账号已登录", Toast.LENGTH_SHORT).show()
+        }
+    }
+    private var morningRunAuthRetried = false
+    private var elecPayLoadingDialog: AlertDialog? = null
+    private val elecPayTimeoutRunnable = Runnable { onElecPayLoadTimeout() }
     private var schedSwipeDownX = 0f
     private var schedSwipeDownY = 0f
     private var schedSwiped = false
@@ -127,6 +163,12 @@ class MainActivity : AppCompatActivity() {
         val nightMode = prefs.getInt("nightMode", AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM)
         AppCompatDelegate.setDefaultNightMode(nightMode)
         super.onCreate(savedInstanceState)
+
+        PickupLauncherHelper.fromIntent(intent)?.let { dest ->
+            PickupLauncherHelper.open(this, dest)
+            finish()
+            return
+        }
 
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
@@ -192,14 +234,14 @@ class MainActivity : AppCompatActivity() {
         renderTodayTab()
         renderScheduleGrid()
 
-        // 已登录直接进首页，绝不后台阻塞；若今天尚未自动同步且已有门户Token，轻量JSON拉一次一卡通与周次
+        // 已登录直接进首页，绝不后台阻塞；首次未登录在当前原生页面弹窗输入账号密码
         val alreadyLogged = prefs.getBoolean("wizard_done", false) ||
             prefs.getString("sessionToken", "").orEmpty().isNotEmpty() ||
             prefs.getBoolean("portal_logged", false)
+        binding.bottomNav.selectedItemId = R.id.nav_today
         if (!alreadyLogged) {
-            startLoginWizard()
+            binding.root.post { startLoginWizard() }
         } else {
-            binding.bottomNav.selectedItemId = R.id.nav_today
             if (!isSyncedToday("ecard") && prefs.getString("superapp_idToken", "").orEmpty().isNotEmpty()) {
                 refreshEcardDataAsync(silent = true)
             }
@@ -227,6 +269,14 @@ class MainActivity : AppCompatActivity() {
         })
     }
 
+    override fun onNewIntent(intent: android.content.Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        PickupLauncherHelper.fromIntent(intent)?.let { dest ->
+            PickupLauncherHelper.open(this, dest)
+        }
+    }
+
     private fun setupGreetingHeader() {
         val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
         binding.tvGreeting.text = when {
@@ -237,7 +287,7 @@ class MainActivity : AppCompatActivity() {
             else -> "晚上好!"
         }
         val dateStr = SimpleDateFormat("M月d日 EEEE", Locale.CHINA).format(Date())
-        binding.tvDateSub.text = "$dateStr · 第${currentWeek}周 · 淮阴工学院"
+        binding.tvDateSub.text = "$dateStr · 第${currentWeek}周 · 淮安大学"
     }
 
     private fun setupNavigation() {
@@ -280,6 +330,7 @@ class MainActivity : AppCompatActivity() {
                 binding.webPortal.onResume()
                 binding.webCampus.onPause()
             }
+            ensureBrowserLoaded(browserShowCampus)
         } else {
             if (!headlessCampusActive && !headlessPortalActive) {
                 binding.layoutBrowser.visibility = View.GONE
@@ -313,6 +364,7 @@ class MainActivity : AppCompatActivity() {
         binding.layoutCampusEcardDetail.visibility = if (page == 2) View.VISIBLE else View.GONE
         binding.layoutCampusRunDetail.visibility = if (page == 3) View.VISIBLE else View.GONE
         binding.layoutCampusEduDetail.visibility = if (page == 4) View.VISIBLE else View.GONE
+        binding.layoutCampusPickupDetail.visibility = if (page == 5) View.VISIBLE else View.GONE
         if (page == 4) refreshEduCenterUiFromPrefs()
     }
 
@@ -329,11 +381,18 @@ class MainActivity : AppCompatActivity() {
             binding.webPortal.onResume()
             binding.webCampus.onPause()
         }
-        binding.btnWebSwitchEngine.text = if (campusMode) "切到官网" else "切到掌上"
+        binding.btnWebSwitchEngine.text = if (campusMode) "切到官网" else "切到电费"
         binding.btnWebGrabSchedule.visibility = if (campusMode) View.GONE else View.VISIBLE
-        binding.tvWebTitle.text = title ?: if (campusMode) "掌上校园 · 电费充值" else "淮阴工学院 · 官网"
+        binding.tvWebTitle.text = title ?: if (campusMode) "电费充值" else "淮安大学 · 教务系统"
         if (!targetUrl.isNullOrBlank()) {
-            if (campusMode) binding.webCampus.loadUrl(targetUrl) else binding.webPortal.loadUrl(targetUrl)
+            if (campusMode) {
+                binding.webCampus.loadUrl(targetUrl)
+            } else {
+                lastPortalLoadWasHeadless = false
+                binding.webPortal.loadUrl(targetUrl)
+            }
+        } else {
+            ensureBrowserLoaded(campusMode)
         }
         if (binding.bottomNav.selectedItemId != R.id.nav_portal) {
             binding.bottomNav.selectedItemId = R.id.nav_portal
@@ -342,53 +401,361 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // ==================== 两步登录引导 ====================
+    private fun ensureBrowserLoaded(campusMode: Boolean) {
+        if (campusMode) {
+            val u = binding.webCampus.url.orEmpty()
+            if (u.isBlank() || u == "about:blank") {
+                binding.tvWebTitle.text = "电费充值"
+                binding.webCampus.loadUrl(CAMPUS_URL)
+            }
+        } else {
+            val u = binding.webPortal.url.orEmpty()
+            if (u.isBlank() || u == "about:blank" || lastPortalLoadWasHeadless) {
+                lastPortalLoadWasHeadless = false
+                binding.tvWebTitle.text = "淮安大学 · 教务系统"
+                val savedEdu = prefs.getString("url_edu_home", "").orEmpty()
+                val entryUrl = when {
+                    savedEdu.contains("xsMain") || savedEdu.contains("jsxsd") -> savedEdu
+                    prefs.getBoolean("portal_logged", false) -> EDU_MAIN_URL
+                    else -> PORTAL_URL
+                }
+                if (entryUrl == PORTAL_URL) pendingPortalClickText = "教务系统"
+                binding.webPortal.loadUrl(entryUrl)
+            }
+        }
+    }
 
-    private fun startLoginWizard() {
-        wizardStep = 1
-        binding.cardWizardBanner.visibility = View.VISIBLE
-        updateWizardUi()
-        showBrowserTab(campusMode = false, targetUrl = PORTAL_LOGIN_URL, title = "第 1/2 步 · 登录学校官网")
+    // ==================== 原生双端登录向导与后台密码校验 ====================
+
+    private fun startLoginWizard(focusCampus: Boolean = false, afterCampusElec: Boolean = false) {
+        wizardStep = 0
+        binding.cardWizardBanner.visibility = View.GONE
+        showNativeLoginDialog(
+            title = if (focusCampus) "电费充值登录" else "淮安大学 · 账号登录",
+            focusCampus = focusCampus,
+            afterCampusSuccessStartElec = afterCampusElec
+        )
     }
 
     private fun updateWizardUi() {
-        if (wizardStep == 1) {
-            binding.tvWizardTitle.text = "第 1/2 步：请先登录学校官网账号"
-            binding.tvWizardSub.text = "登录后进入教务自动同步19周课表；点「下一步」去掌上校园"
-            binding.btnWizardNext.text = "下一步"
-        } else if (wizardStep == 2) {
-            binding.tvWizardTitle.text = "第 2/2 步：请登录掌上校园（仅用于电费）"
-            binding.tvWizardSub.text = "登录后点「完成」，以后免重复登录"
-            binding.btnWizardNext.text = "完成"
-        } else {
-            binding.cardWizardBanner.visibility = View.GONE
-        }
+        binding.cardWizardBanner.visibility = View.GONE
     }
 
     private fun setupWizardActions() {
         binding.btnTodayLoginWizard.setOnClickListener { startLoginWizard() }
         binding.btnRestartWizard.setOnClickListener { startLoginWizard() }
-
         binding.btnWizardSkip.setOnClickListener {
             wizardStep = 0
             prefs.edit().putBoolean("wizard_done", true).apply()
             binding.cardWizardBanner.visibility = View.GONE
-            binding.bottomNav.selectedItemId = R.id.nav_today
+        }
+        binding.btnWizardNext.setOnClickListener {
+            binding.cardWizardBanner.visibility = View.GONE
+            startLoginWizard()
+        }
+    }
+
+    private fun showNativeLoginDialog(
+        title: String = "淮安大学 · 账号登录",
+        focusCampus: Boolean = false,
+        afterCampusSuccessStartElec: Boolean = false
+    ) {
+        val density = resources.displayMetrics.density
+        val acc = AccountManager.getActiveAccount(this)
+        val wrap = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+
+        val tip = TextView(this).apply {
+            text = "输入账号密码后将在后台自动登录并校验（仅本地保存），无需进入网页操作；暂不需要的部分可留空。"
+            textSize = 12f
+            setLineSpacing(4f, 1.15f)
+            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_sub))
+            setPadding(0, 0, 0, (10 * density).toInt())
+        }
+        wrap.addView(tip)
+
+        fun sectionLabel(lbl: String): TextView = TextView(this).apply {
+            text = lbl
+            textSize = 13f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_main))
+            setPadding(0, (4 * density).toInt(), 0, (6 * density).toInt())
         }
 
-        binding.btnWizardNext.setOnClickListener {
-            if (wizardStep == 1) {
-                prefs.edit().putBoolean("portal_logged", true).apply()
-                wizardStep = 2
-                updateWizardUi()
-                showBrowserTab(campusMode = true, targetUrl = CAMPUS_URL, title = "第 2/2 步 · 登录掌上校园")
-            } else {
-                syncCampusLocalStorage()
-                wizardStep = 0
+        wrap.addView(sectionLabel("学校官网账号（课表 · 考试 · 一卡通 · 晨跑）"))
+        val etPortalU = styledEditText("官网学号（选填）", acc?.portalUser.orEmpty())
+        val etPortalP = styledEditText("官网密码（选填）", acc?.portalPass.orEmpty(), isPassword = true)
+        wrap.addView(etPortalU); wrap.addView(etPortalP)
+
+        wrap.addView(sectionLabel("电费充值账号与宿舍（查询电量 · 微信充值）"))
+        val etCampusU = styledEditText("电费充值手机号/账号", acc?.campusUser.orEmpty())
+        val etCampusP = styledEditText("电费充值密码", acc?.campusPass.orEmpty(), isPassword = true)
+        val spCampus = styledSpinner(
+            listOf("北京路校区", "枚乘路校区", "萧湖校区"),
+            when (selectedElecCampus) { "beijing" -> 0; "xiaohu" -> 2; else -> 1 }
+        )
+        val etBldg = styledEditText("宿舍楼号（如 36 或 4，选填）", binding.etBuildingNo.text?.toString().orEmpty())
+        val etRoom = styledEditText("宿舍号（如 212，选填）", binding.etAccountNo.text?.toString().orEmpty())
+        wrap.addView(etCampusU); wrap.addView(etCampusP); wrap.addView(spCampus); wrap.addView(etBldg); wrap.addView(etRoom)
+
+        if (focusCampus) {
+            val targetEt = if (etCampusU.text.isNullOrBlank()) etCampusU else etCampusP
+            targetEt.requestFocus()
+        }
+
+        val dlg = buildRoundedDialog(
+            title = title,
+            body = wrap,
+            posText = "保存并后台验证",
+            negText = "暂不设置",
+            onCancel = {
                 prefs.edit().putBoolean("wizard_done", true).apply()
-                binding.cardWizardBanner.visibility = View.GONE
-                binding.bottomNav.selectedItemId = R.id.nav_today
-                Toast.makeText(this, "双端登录完成", Toast.LENGTH_SHORT).show()
+            },
+            wrapScroll = true
+        ) {
+            val pu = etPortalU.text.toString().trim()
+            val pp = etPortalP.text.toString()
+            val cu = etCampusU.text.toString().trim()
+            val cp = etCampusP.text.toString()
+            val bStr = etBldg.text.toString().trim()
+            val rStr = etRoom.text.toString().trim()
+            selectedElecCampus = when (spCampus.selectedItemPosition) { 0 -> "beijing"; 2 -> "xiaohu"; else -> "meicheng" }
+
+            val portalChanged = (pu != acc?.portalUser.orEmpty()) || (pp != acc?.portalPass.orEmpty())
+            val campusChanged = (cu != acc?.campusUser.orEmpty()) || (cp != acc?.campusPass.orEmpty())
+
+            if (pu.isNotEmpty() || pp.isNotEmpty() || cu.isNotEmpty() || cp.isNotEmpty()) {
+                val updated = AccountManager.SavedAccount(
+                    id = acc?.id ?: "acc_${System.currentTimeMillis()}",
+                    label = acc?.label?.ifBlank { pu.ifBlank { cu } } ?: pu.ifBlank { cu },
+                    portalUser = pu.ifEmpty { acc?.portalUser.orEmpty() },
+                    portalPass = pp.ifEmpty { acc?.portalPass.orEmpty() },
+                    campusUser = cu.ifEmpty { acc?.campusUser.orEmpty() },
+                    campusPass = cp.ifEmpty { acc?.campusPass.orEmpty() }
+                )
+                AccountManager.saveOrUpdateAccount(this, updated)
+                renderSavedAccounts()
+            }
+
+            binding.etBuildingNo.setText(bStr)
+            binding.etAccountNo.setText(rStr)
+            prefs.edit()
+                .putBoolean("wizard_done", true)
+                .putString("saved_elec_campus", selectedElecCampus)
+                .putString("saved_buildingNo", bStr)
+                .putString("saved_accountNo", rStr)
+                .apply()
+            updateCampusChipsUi()
+            refreshSessionStatusUi()
+
+            val hasRoom = bStr.isNotEmpty() && rStr.isNotEmpty()
+            val sessEmpty = prefs.getString("sessionToken", "").orEmpty().isEmpty()
+            if (cu.isNotEmpty() && cp.isNotEmpty()) {
+                if (campusChanged || sessEmpty) {
+                    verifyCampusLoginHeadless(
+                        startElecAfter = afterCampusSuccessStartElec || hasRoom,
+                        forceResetSession = campusChanged
+                    )
+                } else if (afterCampusSuccessStartElec || hasRoom) {
+                    startElecAutomation(autoPay = false)
+                }
+            } else if ((afterCampusSuccessStartElec || hasRoom) && !sessEmpty) {
+                startElecAutomation(autoPay = false)
+            }
+
+            if (pu.isNotEmpty() && pp.isNotEmpty() && (portalChanged || !prefs.getBoolean("portal_logged", false))) {
+                verifyPortalLoginHeadless(forceResetSession = portalChanged)
+            }
+        }
+        dlg.setCanceledOnTouchOutside(false)
+    }
+
+    private fun verifyPortalLoginHeadless(forceResetSession: Boolean = false) {
+        val acc = AccountManager.getActiveAccount(this)
+        val pu = acc?.portalUser.orEmpty()
+        val pp = acc?.portalPass.orEmpty()
+        if (pu.isBlank() || pp.isBlank()) return
+        if (forceResetSession) {
+            prefs.edit().putBoolean("portal_logged", false).apply()
+        }
+        portalLoginVerifying = true
+        portalLoginSubmitted = false
+        portalLoginErrorShown = false
+        binding.webPortal.removeCallbacks(portalLoginTimeoutRunnable)
+        binding.webPortal.postDelayed(portalLoginTimeoutRunnable, 22000L)
+        Toast.makeText(this, "正在后台验证官网账号并登录...", Toast.LENGTH_SHORT).show()
+        activateHeadlessWeb(isCampus = false)
+        val loginUrl = if (forceResetSession) "$PORTAL_LOGIN_URL&renew=true" else PORTAL_LOGIN_URL
+        binding.webPortal.loadUrl(loginUrl)
+    }
+
+    private fun verifyCampusLoginHeadless(startElecAfter: Boolean, forceResetSession: Boolean = false) {
+        val acc = AccountManager.getActiveAccount(this)
+        val cu = acc?.campusUser.orEmpty()
+        val cp = acc?.campusPass.orEmpty()
+        if (cu.isBlank() || cp.isBlank()) return
+        if (forceResetSession) {
+            prefs.edit().remove("sessionToken").apply()
+            campusNeedResetBeforeVerify = true
+        } else {
+            campusNeedResetBeforeVerify = false
+        }
+        campusLoginVerifying = true
+        campusLoginVerifyElecAfter = startElecAfter
+        campusLoginErrorShown = false
+        campusLoginDeadlineMs = System.currentTimeMillis() + 20000L
+        Toast.makeText(this, "正在后台验证电费充值账号密码...", Toast.LENGTH_SHORT).show()
+        activateHeadlessWeb(isCampus = true)
+        binding.webCampus.loadUrl(CAMPUS_URL)
+        binding.webCampus.removeCallbacks(campusLoginVerifyRunnable)
+        binding.webCampus.postDelayed(campusLoginVerifyRunnable, 900)
+    }
+
+    private fun notifyCampusPasswordError(reason: String) {
+        if (campusLoginErrorShown) return
+        campusLoginErrorShown = true
+        campusLoginVerifying = false
+        elecAutoActive = false
+        val needElecAfter = campusLoginVerifyElecAfter || elecAutoPay
+        dismissElecPayLoadingDialog()
+        binding.webCampus.removeCallbacks(campusLoginVerifyRunnable)
+        binding.webCampus.removeCallbacks(elecAutoRunnable)
+        releaseHeadlessWeb(isCampus = true)
+        refreshSessionStatusUi()
+        val msg = reason.ifBlank { "电费充值账号或密码错误" }
+        binding.tvElecMatchedTip.text = "登录失败：$msg"
+        showRoundedMessageDialog(
+            title = "电费充值密码错误",
+            message = "$msg，请检查账号或密码后重新输入。",
+            posText = "重新输入",
+            negText = "取消"
+        ) {
+            showNativeLoginDialog(
+                title = "电费充值登录",
+                focusCampus = true,
+                afterCampusSuccessStartElec = needElecAfter
+            )
+        }
+    }
+
+    private fun advanceCampusLoginVerify() {
+        binding.webCampus.removeCallbacks(campusLoginVerifyRunnable)
+        if (!campusLoginVerifying) return
+        if (System.currentTimeMillis() > campusLoginDeadlineMs) {
+            campusLoginVerifying = false
+            releaseHeadlessWeb(isCampus = true)
+            refreshSessionStatusUi()
+            Toast.makeText(this, "电费账号验证超时，请核对账号密码或网络", Toast.LENGTH_LONG).show()
+            return
+        }
+        val acc = AccountManager.getActiveAccount(this)
+        val cu = acc?.campusUser.orEmpty()
+        val cp = acc?.campusPass.orEmpty()
+        if (cu.isBlank() || cp.isBlank()) {
+            campusLoginVerifying = false
+            releaseHeadlessWeb(isCampus = true)
+            return
+        }
+        if (campusNeedResetBeforeVerify && binding.webCampus.url.orEmpty().contains("sinojy.cn")) {
+            campusNeedResetBeforeVerify = false
+            binding.webCampus.evaluateJavascript(
+                "try{localStorage.clear();sessionStorage.clear();window.__hygxySessionToken='';location.replace(${JSONObject.quote(CAMPUS_URL)});}catch(e){}",
+                null
+            )
+            binding.webCampus.postDelayed(campusLoginVerifyRunnable, 1000)
+            return
+        }
+        val js = """
+            (function(){
+              var txt = (document.body && document.body.innerText) || '';
+              var uEl = document.getElementById('userName') || document.querySelector('input[placeholder*="手机号"], input[placeholder*="账号"]');
+              var pEl = document.getElementById('pwd') || document.querySelector('input[type="password"]');
+              var tok = '';
+              try {
+                tok = window.__hygxySessionToken || localStorage.getItem('sessionToken') || sessionStorage.getItem('sessionToken') || '';
+                if (!tok) {
+                  var ld = localStorage.getItem('loginData') || sessionStorage.getItem('loginData') || '';
+                  if (ld && ld.charAt(0) === '{') tok = JSON.parse(ld).sessionToken || '';
+                }
+              } catch(e) {}
+              if (tok && tok !== 'null' && !(uEl && pEl)) {
+                return JSON.stringify({state: 'OK', token: tok});
+              }
+              var toastTxt = '';
+              try {
+                var els = document.querySelectorAll('.am-toast-text, .ant-message, .ant-message-notice, [role="alert"], .error-tip, .err-msg');
+                for (var i = 0; i < els.length; i++) {
+                  var t = (els[i].innerText || '').trim();
+                  if (t) toastTxt += ' ' + t;
+                }
+              } catch(e) {}
+              var allMsg = toastTxt + ' ' + txt;
+              var errM = allMsg.match(/(密码错误|密码不正确|密码有误|手机号或密码[^。\n]{0,16}|账号或密码[^。\n]{0,16}|用户名或密码[^。\n]{0,16}|账号不存在|用户不存在|登录失败[^。\n]{0,16})/);
+              if (window.__hygxyVerifySubmitted && errM) {
+                return JSON.stringify({state: 'ERR', msg: errM[1]});
+              }
+              if (uEl && pEl) {
+                var nowTs = Date.now();
+                if (window.__hygxyVerifyLastSubmit && nowTs - window.__hygxyVerifyLastSubmit < 4000) {
+                  return JSON.stringify({state: 'WAIT'});
+                }
+                window.__hygxyVerifyLastSubmit = nowTs;
+                window.__hygxyVerifySubmitted = true;
+                var setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+                setter.call(uEl, ${JSONObject.quote(cu)});
+                uEl.dispatchEvent(new Event('input', {bubbles:true}));
+                setter.call(pEl, ${JSONObject.quote(cp)});
+                pEl.dispatchEvent(new Event('input', {bubbles:true}));
+                Array.from(document.querySelectorAll('input[type="checkbox"], .ant-checkbox-input, .am-checkbox-input')).forEach(function(cb){
+                  try { if (!cb.checked) cb.click(); } catch(e) {}
+                });
+                var loginBtn = Array.from(document.querySelectorAll('button, [class*="login"], [class*="btn"], a, div')).find(function(b){
+                  var bt = (b.innerText || b.value || '').trim().replace(/\s+/g, '');
+                  var tag = b.tagName ? b.tagName.toLowerCase() : '';
+                  return bt === '登录' && (tag === 'button' || (b.className && String(b.className).indexOf('btn') !== -1) || b.children.length === 0);
+                });
+                if (loginBtn) { try { loginBtn.click(); } catch(e) {} }
+                return JSON.stringify({state: 'SUBMITTED'});
+              }
+              return JSON.stringify({state: 'WAIT'});
+            })();
+        """.trimIndent()
+
+        binding.webCampus.evaluateJavascript(js) { raw ->
+            if (!campusLoginVerifying) return@evaluateJavascript
+            val clean = raw?.trim()?.trim('"')?.replace("\\\"", "\"") ?: ""
+            if (clean.startsWith("{")) {
+                try {
+                    val o = JSONObject(clean)
+                    when (o.optString("state")) {
+                        "OK" -> {
+                            val tok = o.optString("token", "")
+                            if (tok.isNotEmpty() && tok != "null") {
+                                prefs.edit().putString("sessionToken", tok).apply()
+                            }
+                            syncCampusLocalStorage()
+                            campusLoginVerifying = false
+                            val runElec = campusLoginVerifyElecAfter
+                            campusLoginVerifyElecAfter = false
+                            refreshSessionStatusUi()
+                            Toast.makeText(this, "电费充值账号登录成功", Toast.LENGTH_SHORT).show()
+                            val hasRoom = binding.etAccountNo.text?.toString()?.trim().orEmpty().isNotEmpty()
+                            if (runElec && hasRoom) {
+                                startElecAutomation(autoPay = false)
+                            } else {
+                                releaseHeadlessWeb(isCampus = true)
+                            }
+                            return@evaluateJavascript
+                        }
+                        "ERR" -> {
+                            notifyCampusPasswordError(o.optString("msg", "账号或密码错误"))
+                            return@evaluateJavascript
+                        }
+                    }
+                } catch (_: Exception) {
+                }
+            }
+            if (campusLoginVerifying) {
+                binding.webCampus.postDelayed(campusLoginVerifyRunnable, 750)
             }
         }
     }
@@ -482,7 +849,8 @@ class MainActivity : AppCompatActivity() {
                 if (isCampus && u != null && u.contains("pay.sinojy.cn") && elecAutoActive) {
                     appendDebugTrace("HygxyElec", "override -> in-app cashier: $u")
                     elecAutoActive = false
-                    releaseHeadlessWebViews()
+                    dismissElecPayLoadingDialog()
+                    releaseHeadlessWeb(isCampus = true)
                     refreshSessionStatusUi()
                     openCashierDialog(u, null)
                     return true
@@ -491,6 +859,7 @@ class MainActivity : AppCompatActivity() {
                 if (handled && isCampus && u != null && (u.startsWith("weixin://", true) || u.startsWith("alipays://", true))) {
                     appendDebugTrace("HygxyElec", "launched native pay app: $u")
                     elecAutoActive = false
+                    dismissElecPayLoadingDialog()
                     binding.tvElecMatchedTip.text = "已拉起客户端支付，请在微信中确认付款"
                     refreshSessionStatusUi()
                 }
@@ -544,6 +913,18 @@ class MainActivity : AppCompatActivity() {
                             autoFillLoginForm(isCampus = false, url = url)
                         } else if (url.contains("hau.edu.cn") || url.contains("msign") || url.contains("caslogin") || url.contains("webvpn")) {
                             prefs.edit().putBoolean("portal_logged", true).putBoolean("wizard_done", true).apply()
+                            if (portalLoginVerifying) {
+                                portalLoginVerifying = false
+                                portalLoginSubmitted = false
+                                binding.webPortal.removeCallbacks(portalLoginTimeoutRunnable)
+                                refreshSessionStatusUi()
+                                Toast.makeText(this@MainActivity, "学校官网登录成功", Toast.LENGTH_SHORT).show()
+                                binding.webPortal.postDelayed({
+                                    if (!headlessScheduleSync && !headlessEcardSync && !morningRunAutoSync && !eduDataAutoSync) {
+                                        releaseHeadlessWeb(isCampus = false)
+                                    }
+                                }, 2500)
+                            }
                             syncPortalEcardAndToken(url)
                             extractMorningRunIfReady(url)
                             extractEduInfoIfReady(url)
@@ -941,6 +1322,43 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun onPortalLoginSubmitted() {
+            runOnUiThread { portalLoginSubmitted = true }
+        }
+
+        @JavascriptInterface
+        fun onPortalLoginError(errMsg: String) {
+            runOnUiThread {
+                if (portalLoginErrorShown) return@runOnUiThread
+                portalLoginErrorShown = true
+                val wasHeadlessOrVerifying = portalLoginVerifying || headlessPortalActive || headlessScheduleSync || headlessEcardSync || morningRunAutoSync || eduDataAutoSync
+                portalLoginVerifying = false
+                portalLoginSubmitted = false
+                headlessScheduleSync = false
+                headlessEcardSync = false
+                morningRunAutoSync = false
+                eduDataAutoSync = false
+                binding.webPortal.removeCallbacks(portalLoginTimeoutRunnable)
+                binding.webPortal.removeCallbacks(scheduleSyncTimeoutRunnable)
+                binding.webPortal.removeCallbacks(ecardSyncTimeoutRunnable)
+                if (wasHeadlessOrVerifying) {
+                    releaseHeadlessWeb(isCampus = false)
+                }
+                prefs.edit().putBoolean("portal_logged", false).apply()
+                refreshSessionStatusUi()
+                val detail = errMsg.trim().ifEmpty { "学号或密码错误" }
+                showRoundedMessageDialog(
+                    title = "学校官网密码错误",
+                    message = "官网统一认证登录失败（$detail），请重新输入学号和密码。",
+                    posText = "重新输入",
+                    negText = "取消"
+                ) {
+                    showNativeLoginDialog(title = "学校官网登录", focusCampus = false)
+                }
+            }
+        }
+
+        @JavascriptInterface
         fun onWeekProgress(week: Int, total: Int) {
             runOnUiThread {
                 binding.tvWebTitle.text = "自动同步第 $week/$total 周课表..."
@@ -950,7 +1368,7 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun onScheduleScrapeResult(jsonStr: String, manual: Boolean) {
             runOnUiThread {
-                binding.tvWebTitle.text = "淮阴工学院 · 官网"
+                binding.tvWebTitle.text = "淮安大学 · 教务系统"
                 try {
                     val arr = JSONArray(jsonStr)
                     if (arr.length() == 0) {
@@ -998,19 +1416,31 @@ class MainActivity : AppCompatActivity() {
                         )
                     }
                     if (result.isEmpty()) {
-                        if (manual) {
+                        if (manual && !headlessScheduleSync) {
                             Toast.makeText(this@MainActivity, "未解析到 1-18 周有效课程，请打开教务「学期理论课表（周次选全部）」后再试", Toast.LENGTH_LONG).show()
                         }
                         return@runOnUiThread
                     }
+                    val wasHeadless = headlessScheduleSync
+                    headlessScheduleSync = false
+                    binding.webPortal.removeCallbacks(scheduleSyncTimeoutRunnable)
                     ScheduleManager.saveCourses(this@MainActivity, result)
                     renderScheduleGrid()
                     renderTodayTab()
                     if (CourseAlarmHelper.isEnabled(this@MainActivity)) {
                         binding.tvRemindStatus.text = CourseAlarmHelper.scheduleNextReminder(this@MainActivity)
                     }
-                    Toast.makeText(this@MainActivity, "已自动导入 ${ScheduleManager.getCourses(this@MainActivity).size} 门课程（1-18周动态同步）", Toast.LENGTH_LONG).show()
-                    if (manual) binding.bottomNav.selectedItemId = R.id.nav_schedule
+                    val count = ScheduleManager.getCourses(this@MainActivity).size
+                    Toast.makeText(
+                        this@MainActivity,
+                        if (wasHeadless) "已在后台自动同步 $count 门全学期课程" else "已自动导入 $count 门课程（1-18周动态同步）",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    if (wasHeadless) {
+                        releaseHeadlessWeb(isCampus = false)
+                    } else if (manual) {
+                        binding.bottomNav.selectedItemId = R.id.nav_schedule
+                    }
                 } catch (e: Exception) {
                     if (manual) Toast.makeText(this@MainActivity, "课表解析失败：${e.message}", Toast.LENGTH_SHORT).show()
                 }
@@ -1024,9 +1454,26 @@ class MainActivity : AppCompatActivity() {
                 try {
                     val o = JSONObject(jsonStr)
                     if (o.optString("status") == "NEED_LOGIN") {
-                        releaseHeadlessWebViews()
-                        Toast.makeText(this@MainActivity, "请先完成官网统一认证登录后再同步晨跑", Toast.LENGTH_SHORT).show()
-                        showBrowserTab(campusMode = false, targetUrl = PORTAL_LOGIN_URL, title = "官网登录")
+                        val acc = AccountManager.getActiveAccount(this@MainActivity)
+                        val hasPortalCreds = !acc?.portalUser.isNullOrBlank() && !acc?.portalPass.isNullOrBlank()
+                        if (!morningRunAuthRetried && hasPortalCreds) {
+                            morningRunAuthRetried = true
+                            morningRunAutoSync = true
+                            portalLoginSubmitted = false
+                            activateHeadlessWeb(isCampus = false)
+                            pendingPortalClickText = "阳光晨跑"
+                            binding.webPortal.loadUrl(PORTAL_LOGIN_URL)
+                            return@runOnUiThread
+                        }
+                        releaseHeadlessWeb(isCampus = false)
+                        showRoundedMessageDialog(
+                            title = "需要登录学校官网",
+                            message = "官网登录状态已失效，请输入学校官网学号和密码进行后台自动登录。",
+                            posText = "去输入",
+                            negText = "取消"
+                        ) {
+                            showNativeLoginDialog(title = "学校官网登录", focusCampus = false)
+                        }
                         return@runOnUiThread
                     }
                     val validCount = o.optString("validCount", "")
@@ -1083,6 +1530,7 @@ class MainActivity : AppCompatActivity() {
                     markSyncedToday("edu")
                 }
                 refreshEduCenterUiFromPrefs()
+                renderTodayTab()
                 releaseHeadlessWebViews()
             }
         }
@@ -1463,7 +1911,7 @@ class MainActivity : AppCompatActivity() {
         )
         showRoundedChoiceDialog("导入 1-20 周动态课表", options) { which ->
             when (which) {
-                0 -> openPortalSmartService("url_edu_schedule", "教务系统", PORTAL_URL)
+                0 -> syncScheduleHeadless()
                 1 -> splitCurrentEduWebWithAi()
                 2 -> {
                     val cfg = AiScheduleImporter.getConfig(this)
@@ -1523,8 +1971,8 @@ class MainActivity : AppCompatActivity() {
                 ?.replace("\\\"", "\"")
                 .orEmpty()
             if (clean.length < 20) {
-                Toast.makeText(this, "请先进入教务「学期理论课表（周次选全部）」后再点此项", Toast.LENGTH_LONG).show()
-                openPortalSmartService("url_edu_schedule", "教务系统", PORTAL_URL)
+                Toast.makeText(this, "当前未检测到网页课表，正在转为后台自动抓取全学期课表...", Toast.LENGTH_LONG).show()
+                syncScheduleHeadless()
                 return@evaluateJavascript
             }
             Toast.makeText(this, "正由 ${cfg.model}（低推理）划分全学期课表...", Toast.LENGTH_SHORT).show()
@@ -1691,7 +2139,9 @@ class MainActivity : AppCompatActivity() {
             animateWeekSwitch(targetW, direction = 1)
         }
         binding.btnAddCourse.setOnClickListener { showAddCourseDialog() }
-        binding.btnAddTodo.setOnClickListener { showAddTodoDialog() }
+        binding.btnRefreshTodayExam.setOnClickListener { syncEduCenterHeadless(targetKind = "考试安排", force = true) }
+        binding.btnTodayExamDetail.setOnClickListener { openEduNativePage(autoSyncKind = "考试安排") }
+        binding.btnTodayPickupDetail.setOnClickListener { openPickupNativePage() }
     }
 
     private fun animateWeekSwitch(targetWeek: Int, direction: Int) {
@@ -1850,45 +2300,8 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        val todos = ScheduleManager.getTodos(this)
-        binding.listTodos.removeAllViews()
-        todos.forEach { item ->
-            val row = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                background = GradientDrawable().apply {
-                    setColor(ContextCompat.getColor(this@MainActivity, R.color.card_bg))
-                    cornerRadius = 14f * density
-                    setStroke((1 * density).toInt(), ContextCompat.getColor(this@MainActivity, R.color.card_stroke))
-                }
-                val p = (12 * density).toInt()
-                setPadding(p, p, p, p)
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { bottomMargin = (8 * density).toInt() }
-                setOnClickListener {
-                    item.done = !item.done
-                    ScheduleManager.saveTodos(this@MainActivity, todos)
-                    renderTodayTab()
-                }
-            }
-            val tvTitle = TextView(this).apply {
-                text = (if (item.done) "✓ " else "○ ") + item.title
-                textSize = 13f
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-                setTextColor(ContextCompat.getColor(this@MainActivity, if (item.done) R.color.text_sub else R.color.text_main))
-                if (item.done) paintFlags = paintFlags or Paint.STRIKE_THRU_TEXT_FLAG
-            }
-            val tvTime = TextView(this).apply {
-                text = item.timeHint
-                textSize = 11f
-                setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_sub))
-            }
-            row.addView(tvTitle)
-            row.addView(tvTime)
-            binding.listTodos.addView(row)
-        }
+        renderTodayExamSection(density)
+        renderTodayPickupSection(density)
     }
 
     private fun updateWeekTitleAndGrid() {
@@ -2455,22 +2868,200 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun showAddTodoDialog() {
-        val et = styledEditText("输入作业或待办事项...")
-        buildRoundedDialog("新增作业 / 待办", et, "添加") {
-            val txt = et.text.toString().trim()
-            if (txt.isNotEmpty()) {
-                val list = ScheduleManager.getTodos(this)
-                list.add(0, ScheduleManager.TodoItem(txt, "今天", false))
-                ScheduleManager.saveTodos(this, list)
-                renderTodayTab()
+    private data class ExamNoticeItem(
+        val title: String,
+        val detail: String,
+        val isQuiz: Boolean
+    )
+
+    private fun parseExamNotifications(rawText: String): List<ExamNoticeItem> {
+        if (rawText.isBlank()) return emptyList()
+        val items = mutableListOf<ExamNoticeItem>()
+        var inQuiz = false
+        val ignoreMarkers = listOf("暂未公布", "未查询到", "没有查询到", "正在查询", "尚未拉取", "查询超时", "未检测到")
+        val skipFieldValues = setOf("正常考试", "期初考试", "期中考试", "期末考试", "正常", "补考", "重修", "期初", "期中", "期末")
+        rawText.lines().forEach { rawLine ->
+            val line = rawLine.trim()
+            if (line.isEmpty()) return@forEach
+            if (line.contains("【考试安排查询】")) {
+                inQuiz = false
+                return@forEach
             }
+            if (line.contains("【随堂考试查询】")) {
+                inQuiz = true
+                return@forEach
+            }
+            if (ignoreMarkers.any { line.contains(it) }) return@forEach
+            if (line.startsWith("序号") || line.contains("课程名称")) return@forEach
+
+            val tokens = if (line.contains(" · ")) {
+                line.split(" · ").map { it.trim() }.filter { it.isNotEmpty() }
+            } else {
+                line.split(Regex("\\s{2,}|\\t|\\s+")).map { it.trim() }.filter { it.isNotEmpty() }
+            }.dropWhile { it.all { ch -> ch.isDigit() } }
+
+            if (tokens.isEmpty()) return@forEach
+            val courseIdx = tokens.indexOfFirst { tok ->
+                tok.any { it.code in 0x4E00..0x9FFF } &&
+                    !tok.contains("校区") &&
+                    tok !in skipFieldValues &&
+                    !Regex("""^\d{4}-\d{4}-[12]$""").matches(tok)
+            }
+            val title = if (courseIdx >= 0) tokens[courseIdx] else tokens.first()
+            val detailParts = tokens.filterIndexed { idx, _ -> idx != if (courseIdx >= 0) courseIdx else 0 }
+            val detail = detailParts.joinToString(" · ").ifEmpty { "点击查看考场与座位详情" }
+            items.add(ExamNoticeItem(title = title, detail = detail, isQuiz = inQuiz))
+        }
+        return items
+    }
+
+    private fun buildTodayNoticeCard(
+        density: Float,
+        accentColor: Int,
+        title: String,
+        subtitle: String,
+        badgeText: String,
+        onClick: () -> Unit
+    ): LinearLayout {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = GradientDrawable().apply {
+                setColor(ContextCompat.getColor(this@MainActivity, R.color.card_bg))
+                cornerRadius = 14f * density
+                setStroke((1 * density).toInt(), ContextCompat.getColor(this@MainActivity, R.color.card_stroke))
+            }
+            val p = (12 * density).toInt()
+            setPadding(p, p, p, p)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = (8 * density).toInt() }
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { onClick() }
+        }
+        val bar = View(this).apply {
+            layoutParams = LinearLayout.LayoutParams((4 * density).toInt(), (32 * density).toInt()).apply {
+                marginEnd = (10 * density).toInt()
+            }
+            background = GradientDrawable().apply {
+                setColor(accentColor)
+                cornerRadius = 2f * density
+            }
+        }
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            addView(TextView(this@MainActivity).apply {
+                text = title
+                textSize = 13.5f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_main))
+            })
+            addView(TextView(this@MainActivity).apply {
+                text = subtitle
+                textSize = 11f
+                setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_sub))
+            })
+        }
+        val badge = TextView(this).apply {
+            text = badgeText
+            textSize = 11f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(accentColor)
+            setPadding((8 * density).toInt(), (4 * density).toInt(), 0, (4 * density).toInt())
+        }
+        row.addView(bar)
+        row.addView(col)
+        row.addView(badge)
+        return row
+    }
+
+    private fun renderTodayExamSection(density: Float) {
+        val rawExam = prefs.getString("edu_exams_text", "").orEmpty()
+        val exams = parseExamNotifications(rawExam)
+        binding.listTodayExams.removeAllViews()
+        when {
+            rawExam.isBlank() -> {
+                binding.listTodayExams.addView(
+                    buildTodayNoticeCard(
+                        density = density,
+                        accentColor = ContextCompat.getColor(this, R.color.primary),
+                        title = "尚未同步考试安排",
+                        subtitle = "来自教务系统「考试安排查询」，点击立即同步",
+                        badgeText = "同步 ›"
+                    ) {
+                        syncEduCenterHeadless(targetKind = "考试安排", force = true)
+                    }
+                )
+            }
+            exams.isEmpty() -> {
+                binding.listTodayExams.addView(
+                    buildTodayNoticeCard(
+                        density = density,
+                        accentColor = Color.parseColor("#64748B"),
+                        title = "本学期暂未公布考试安排",
+                        subtitle = "已连接教务「考试安排查询」，点击进入查看或刷新",
+                        badgeText = "查看 ›"
+                    ) {
+                        openEduNativePage(autoSyncKind = "考试安排")
+                    }
+                )
+            }
+            else -> {
+                exams.forEach { exam ->
+                    val accent = if (exam.isQuiz) Color.parseColor("#F59E0B") else ContextCompat.getColor(this, R.color.primary)
+                    val tag = if (exam.isQuiz) "随堂" else "考试"
+                    binding.listTodayExams.addView(
+                        buildTodayNoticeCard(
+                            density = density,
+                            accentColor = accent,
+                            title = exam.title,
+                            subtitle = exam.detail,
+                            badgeText = "$tag ›"
+                        ) {
+                            openEduNativePage(autoSyncKind = "考试安排")
+                        }
+                    )
+                }
+            }
+        }
+    }
+
+    private fun renderTodayPickupSection(density: Float) {
+        binding.listTodayPickup.removeAllViews()
+        val entries = listOf(
+            Triple(PickupLauncherHelper.Destination.TAOBAO_PENDING, "淘宝待取快递通知", "查看 ›"),
+            Triple(PickupLauncherHelper.Destination.PINDUODUO_PENDING, "拼多多待取快递通知", "查看 ›")
+        )
+        entries.forEach { (dest, title, actionText) ->
+            binding.listTodayPickup.addView(
+                buildTodayNoticeCard(
+                    density = density,
+                    accentColor = Color.parseColor(dest.accentHex),
+                    title = title,
+                    subtitle = dest.subtitle,
+                    badgeText = actionText
+                ) {
+                    PickupLauncherHelper.open(this, dest)
+                }
+            )
         }
     }
 
     // ==================== 掌上电费会话同步、DOM 兜底与实时电量 ====================
 
     inner class CampusBridge {
+        @JavascriptInterface
+        fun onLoginError(msg: String) {
+            runOnUiThread {
+                if (campusLoginVerifying || elecAutoActive) {
+                    notifyCampusPasswordError(msg)
+                }
+            }
+        }
+
         @JavascriptInterface
         fun onLoginCredentials(user: String, pass: String) {
             if (user.isBlank() || pass.isBlank()) return
@@ -2575,8 +3166,18 @@ class MainActivity : AppCompatActivity() {
                 } catch (e) {}
                 this.addEventListener('load', function(){
                   try {
-                    if (self.__hygxyUrl && (self.__hygxyUrl.indexOf('selectAndCheckOrder') !== -1 || self.__hygxyUrl.indexOf('toShowPayRecharge') !== -1 || self.__hygxyUrl.indexOf('typeList') !== -1 || self.__hygxyUrl.indexOf('merMapList') !== -1 || self.__hygxyUrl.indexOf('createPage') !== -1)) {
-                      HygxyCampusBridge.onRechargeApiCaptured(self.__hygxyUrl, bodyStr, self.responseText || '');
+                    var u = self.__hygxyUrl || '';
+                    var respTxt = self.responseText || '';
+                    if (u && (u.indexOf('selectAndCheckOrder') !== -1 || u.indexOf('toShowPayRecharge') !== -1 || u.indexOf('typeList') !== -1 || u.indexOf('merMapList') !== -1 || u.indexOf('createPage') !== -1)) {
+                      HygxyCampusBridge.onRechargeApiCaptured(u, bodyStr, respTxt);
+                    }
+                    if (respTxt && respTxt.charAt(0) === '{') {
+                      var rJson = JSON.parse(respTxt);
+                      var rMsg = String(rJson.message || rJson.msg || rJson.errorMsg || '');
+                      var isLoginApi = /login|sso|auth|token/i.test(u) || /密码|账号|用户名|手机号/.test(rMsg);
+                      if (isLoginApi && (rJson.type === 'E' || (rJson.code && String(rJson.code) !== '30300000' && String(rJson.code) !== '0' && String(rJson.code) !== '200')) && /密码|错误|账号|不存在|锁定|不正确|失败/.test(rMsg)) {
+                        HygxyCampusBridge.onLoginError(rMsg);
+                      }
                     }
                   } catch (e) {}
                 });
@@ -2700,7 +3301,7 @@ class MainActivity : AppCompatActivity() {
         binding.tvElecDetailPower.text = powerDisplay
 
         if (sess.isNotEmpty()) {
-            binding.tvHeroBadge.text = "● 掌上已就绪"
+            binding.tvHeroBadge.text = "● 电费充值已就绪"
             binding.btnGoLogin.text = "电费充值 ›"
             binding.tvSessionStatus.text = if (savedBal.isNotEmpty()) {
                 "当前余额：$savedBal · 点卡片进入电费充值（默认微信支付）"
@@ -2708,13 +3309,13 @@ class MainActivity : AppCompatActivity() {
                 "点左侧刷新电量，或点击卡片进入原生电费充值页"
             }
         } else {
-            binding.tvHeroBadge.text = "● 掌上未登录"
+            binding.tvHeroBadge.text = "● 电费充值未登录"
             binding.btnGoLogin.text = "去设置 ›"
-            binding.tvSessionStatus.text = "点卡片填入掌上账号与宿舍号，全程原生操作"
+            binding.tvSessionStatus.text = "点卡片填入电费充值账号与宿舍号，全程原生操作"
         }
 
         binding.tvDualLoginInfo.text =
-            "官网：${if (portalLogged) "已登录" else "未登录"}  |  掌上(电费)：${if (sess.isNotEmpty()) "已登录" else "未登录"}"
+            "官网：${if (portalLogged) "已登录" else "未登录"}  |  电费充值：${if (sess.isNotEmpty()) "已登录" else "未登录"}"
     }
 
     private fun buildFullRoomNo(building: String, room: String): String {
@@ -2782,8 +3383,7 @@ class MainActivity : AppCompatActivity() {
                     refreshEcardUiFromPrefs()
                     Toast.makeText(this, "已展示本地同步的校园卡信息", Toast.LENGTH_SHORT).show()
                 } else {
-                    Toast.makeText(this, "正在打开官网同步校园卡信息...", Toast.LENGTH_SHORT).show()
-                    showBrowserTab(campusMode = false, targetUrl = PORTAL_URL, title = "同步校园卡信息")
+                    syncEcardHeadless()
                 }
             }
             return
@@ -2821,6 +3421,11 @@ class MainActivity : AppCompatActivity() {
                             .apply()
                         markSyncedToday("ecard")
                         refreshEcardUiFromPrefs()
+                        if (headlessEcardSync) {
+                            headlessEcardSync = false
+                            binding.webPortal.removeCallbacks(ecardSyncTimeoutRunnable)
+                            releaseHeadlessWeb(isCampus = false)
+                        }
                         if (!silent) Toast.makeText(this, "校园卡余额已更新：${ecard.balance}元", Toast.LENGTH_SHORT).show()
                     } else if (!silent) {
                         refreshEcardUiFromPrefs()
@@ -2876,15 +3481,22 @@ class MainActivity : AppCompatActivity() {
                 updateCampusChipsUi()
             }
         }
-        // 一级三气泡 -> 二级页切换（进入二级页时若当天未同步过则轻量拉一次，已同步过秒出缓存）
+        // 一级四气泡 -> 二级页切换（进入二级页时若当天未同步过则轻量拉一次，已同步过秒出缓存）
         binding.cardHero.setOnClickListener { openElecNativePage() }
         binding.btnGoLogin.setOnClickListener { openElecNativePage() }
         binding.cardEcardEntry.setOnClickListener { openEcardNativePage() }
         binding.btnEnterEcardPage.setOnClickListener { openEcardNativePage() }
+        binding.cardPickupEntry.setOnClickListener { openPickupNativePage() }
+        binding.btnEnterPickupPage.setOnClickListener { openPickupNativePage() }
+        binding.btnBubblePickupCainiao.setOnClickListener { PickupLauncherHelper.open(this, PickupLauncherHelper.Destination.CAINIAO) }
+        binding.btnBubblePickupTaobao.setOnClickListener { PickupLauncherHelper.open(this, PickupLauncherHelper.Destination.TAOBAO) }
+        binding.btnBubblePickupPdd.setOnClickListener { PickupLauncherHelper.open(this, PickupLauncherHelper.Destination.PINDUODUO) }
         binding.btnBackFromElec.setOnClickListener { showCampusSubPage(0) }
         binding.btnBackFromEcard.setOnClickListener { showCampusSubPage(0) }
         binding.btnBackFromRun.setOnClickListener { showCampusSubPage(0) }
         binding.btnBackFromEdu.setOnClickListener { showCampusSubPage(0) }
+        binding.btnBackFromPickup.setOnClickListener { showCampusSubPage(0) }
+        setupPickupDetailUi()
 
         binding.btnRefreshMorningRun.setOnClickListener { syncMorningRunHeadless(force = true) }
         binding.btnRunOpenWeb.setOnClickListener {
@@ -2901,7 +3513,7 @@ class MainActivity : AppCompatActivity() {
             binding.bottomNav.selectedItemId = R.id.nav_schedule
         }
         binding.btnEduForceSyncSchedule.setOnClickListener {
-            openPortalSmartService("url_edu_schedule", "学期理论课表", PORTAL_URL)
+            syncScheduleHeadless()
         }
 
         binding.btnElecSetup.setOnClickListener { showElecAccountSetupDialog(afterSaveStartAuto = false) }
@@ -2922,25 +3534,35 @@ class MainActivity : AppCompatActivity() {
         binding.rowActHistory.setOnClickListener { showMorningRunRowDetail("课外活动 · 历史签到", prefs.getString("activity_records_text", "").orEmpty(), "") }
         binding.rowActReq.setOnClickListener { showMorningRunRowDetail("课外活动 · 签到要求", prefs.getString("act_req_text", "").orEmpty(), "") }
 
-        // 教务与阳光晨跑·课外活动入口：优先进入高颜值原生读数二级页
-        binding.btnEduSchedule.setOnClickListener {
+        // 教务与阳光晨跑·课外活动入口：一级气泡展示当日晨跑/活动状态，教务操作放入二级页
+        binding.cardCampusPortalHub.setOnClickListener {
             openEduNativePage(autoSyncKind = null)
         }
-        binding.btnEduExam.setOnClickListener {
-            openEduNativePage(autoSyncKind = "考试安排")
+        binding.btnCampusRefreshRun.setOnClickListener {
+            syncMorningRunHeadless(force = true)
         }
-        binding.btnMorningRun.setOnClickListener {
+        binding.rowCampusHubRunStatus.setOnClickListener {
             openMorningRunNativePage(autoSync = false)
         }
+        binding.rowCampusHubActStatus.setOnClickListener {
+            openMorningRunNativePage(autoSync = false)
+        }
+        binding.btnEduSchedule.setOnClickListener {
+            syncScheduleHeadless()
+        }
+        binding.btnEduExam.setOnClickListener {
+            syncEduCenterHeadless(targetKind = "考试安排", force = true)
+        }
         binding.btnEduHome.setOnClickListener {
-            openEduNativePage(autoSyncKind = "考试安排")
+            openEduNativePage(autoSyncKind = null)
         }
 
-        // 校园服务三气泡自定义颜色（点击右上角「气泡配色」或长按任意气泡卡片）
+        // 校园服务四气泡自定义颜色（点击右上角「气泡配色」或长按任意气泡卡片）
         binding.btnCustomizeBubbles.setOnClickListener { showBubbleColorDialog(0) }
         binding.cardHero.setOnLongClickListener { showBubbleColorDialog(0); true }
         binding.cardEcardEntry.setOnLongClickListener { showBubbleColorDialog(1); true }
         binding.cardCampusPortalHub.setOnLongClickListener { showBubbleColorDialog(2); true }
+        binding.cardPickupEntry.setOnLongClickListener { showBubbleColorDialog(3); true }
 
         listOf(
             binding.chip20 to "20",
@@ -2959,8 +3581,8 @@ class MainActivity : AppCompatActivity() {
         val wrap = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
         }
-        val etCampusU = styledEditText("掌上校园账号（手机号，仅用于电费）", acc?.campusUser.orEmpty())
-        val etCampusP = styledEditText("掌上校园密码", acc?.campusPass.orEmpty(), isPassword = true)
+        val etCampusU = styledEditText("电费充值账号（手机号）", acc?.campusUser.orEmpty())
+        val etCampusP = styledEditText("电费充值密码", acc?.campusPass.orEmpty(), isPassword = true)
         val spCampus = styledSpinner(
             listOf("北京路校区", "枚乘路校区", "萧湖校区"),
             when (selectedElecCampus) { "beijing" -> 0; "xiaohu" -> 2; else -> 1 }
@@ -2969,9 +3591,10 @@ class MainActivity : AppCompatActivity() {
         val etRoom = styledEditText("宿舍号 (如 101 或完整楼号+房号)", binding.etAccountNo.text?.toString().orEmpty())
         wrap.addView(etCampusU); wrap.addView(etCampusP); wrap.addView(spCampus); wrap.addView(etBldg); wrap.addView(etRoom)
 
-        buildRoundedDialog("掌上电费与宿舍设置（全后台自动点选）", wrap, "保存并应用") {
+        buildRoundedDialog("电费充值与宿舍设置（全后台自动点选）", wrap, "保存并应用") {
             val cu = etCampusU.text.toString().trim()
             val cp = etCampusP.text.toString()
+            val campusCredsChanged = (cu != acc?.campusUser.orEmpty()) || (cp != acc?.campusPass.orEmpty())
             if (cu.isNotEmpty() && cp.isNotEmpty()) {
                 val cur = AccountManager.getActiveAccount(this)
                 val updated = AccountManager.SavedAccount(
@@ -2997,10 +3620,57 @@ class MainActivity : AppCompatActivity() {
                 .apply()
             updateCampusChipsUi()
             refreshSessionStatusUi()
-            if (afterSaveStartAuto) {
+            val hasRoom = bStr.isNotEmpty() && rStr.isNotEmpty()
+            val sessEmpty = prefs.getString("sessionToken", "").orEmpty().isEmpty()
+            if (cu.isNotEmpty() && cp.isNotEmpty() && (campusCredsChanged || sessEmpty)) {
+                verifyCampusLoginHeadless(
+                    startElecAfter = afterSaveStartAuto || hasRoom,
+                    forceResetSession = campusCredsChanged
+                )
+            } else if (afterSaveStartAuto || hasRoom) {
                 startElecAutomation(autoPay = false)
             }
         }
+    }
+
+    private fun syncScheduleHeadless() {
+        val acc = AccountManager.getActiveAccount(this)
+        val hasPortalCreds = !acc?.portalUser.isNullOrBlank() && !acc?.portalPass.isNullOrBlank()
+        if (!prefs.getBoolean("portal_logged", false) && !hasPortalCreds) {
+            showNativeLoginDialog(title = "登录学校官网后自动同步课表", focusCampus = false)
+            return
+        }
+        headlessScheduleSync = true
+        binding.webPortal.removeCallbacks(scheduleSyncTimeoutRunnable)
+        binding.webPortal.postDelayed(scheduleSyncTimeoutRunnable, 28000L)
+        Toast.makeText(this, "正在后台静默抓取全学期课表...", Toast.LENGTH_SHORT).show()
+        activateHeadlessWeb(isCampus = false)
+        val saved = prefs.getString("url_edu_schedule", "").orEmpty()
+        val isValidVpnUrl = (saved.startsWith("https://vpn.hau.edu.cn/https/") ||
+            saved.startsWith("https://vpn.hau.edu.cn/http/") ||
+            saved.startsWith("https://vpn.hau.edu.cn/enlink/")) && !saved.contains("/info/")
+        if (isValidVpnUrl) {
+            pendingPortalClickText = null
+            binding.webPortal.loadUrl(saved)
+        } else {
+            pendingPortalClickText = "学期理论课表"
+            binding.webPortal.loadUrl(PORTAL_URL)
+        }
+    }
+
+    private fun syncEcardHeadless() {
+        val acc = AccountManager.getActiveAccount(this)
+        val hasPortalCreds = !acc?.portalUser.isNullOrBlank() && !acc?.portalPass.isNullOrBlank()
+        if (!prefs.getBoolean("portal_logged", false) && !hasPortalCreds) {
+            showNativeLoginDialog(title = "登录学校官网后同步校园卡", focusCampus = false)
+            return
+        }
+        headlessEcardSync = true
+        binding.webPortal.removeCallbacks(ecardSyncTimeoutRunnable)
+        binding.webPortal.postDelayed(ecardSyncTimeoutRunnable, 22000L)
+        Toast.makeText(this, "正在后台同步校园卡余额与流水...", Toast.LENGTH_SHORT).show()
+        activateHeadlessWeb(isCampus = false)
+        binding.webPortal.loadUrl(PORTAL_URL)
     }
 
     private fun resolveTargetElecMerId(campus: String, building: String): String {
@@ -3029,42 +3699,195 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun activateHeadlessWeb(isCampus: Boolean) {
-        headlessCampusActive = isCampus
-        headlessPortalActive = !isCampus
-        binding.layoutBrowser.visibility = View.VISIBLE
-        binding.layoutBrowser.alpha = 0.01f
         if (isCampus) {
+            headlessCampusActive = true
             binding.webCampus.visibility = View.VISIBLE
-            binding.webPortal.visibility = View.GONE
             binding.webCampus.onResume()
-            binding.webPortal.onPause()
+            if (!headlessPortalActive && currentTab != R.id.nav_portal) {
+                binding.webPortal.visibility = View.GONE
+                binding.webPortal.onPause()
+            }
         } else {
+            headlessPortalActive = true
+            lastPortalLoadWasHeadless = true
             binding.webPortal.visibility = View.VISIBLE
-            binding.webCampus.visibility = View.GONE
             binding.webPortal.onResume()
-            binding.webCampus.onPause()
+            if (!headlessCampusActive && currentTab != R.id.nav_portal) {
+                binding.webCampus.visibility = View.GONE
+                binding.webCampus.onPause()
+            }
         }
-        if (currentTab == R.id.nav_campus) binding.layoutCampusHub.bringToFront()
-        else if (currentTab == R.id.nav_today) binding.layoutToday.bringToFront()
+        if (currentTab != R.id.nav_portal) {
+            binding.layoutBrowser.visibility = View.VISIBLE
+            binding.layoutBrowser.alpha = 0.01f
+            when (currentTab) {
+                R.id.nav_campus -> binding.layoutCampusHub.bringToFront()
+                R.id.nav_today -> binding.layoutToday.bringToFront()
+                R.id.nav_schedule -> binding.layoutSchedule.bringToFront()
+                R.id.nav_settings -> binding.layoutSettings.bringToFront()
+            }
+        }
+    }
+
+    private fun releaseHeadlessWeb(isCampus: Boolean) {
+        if (isCampus) {
+            headlessCampusActive = false
+            if (currentTab != R.id.nav_portal) {
+                binding.webCampus.loadUrl("about:blank")
+                binding.webCampus.onPause()
+                binding.webCampus.visibility = View.GONE
+            }
+        } else {
+            headlessPortalActive = false
+            if (currentTab != R.id.nav_portal) {
+                binding.webPortal.onPause()
+                binding.webPortal.visibility = View.GONE
+            }
+        }
+        if (!headlessCampusActive && !headlessPortalActive && currentTab != R.id.nav_portal) {
+            binding.layoutBrowser.visibility = View.GONE
+            binding.layoutBrowser.alpha = 1f
+        }
     }
 
     private fun releaseHeadlessWebViews() {
-        headlessCampusActive = false
-        headlessPortalActive = false
-        if (currentTab != R.id.nav_portal) {
-            binding.layoutBrowser.visibility = View.GONE
-            binding.layoutBrowser.alpha = 1f
-            binding.webCampus.loadUrl("about:blank")
-            binding.webCampus.onPause()
-            binding.webPortal.onPause()
-        }
+        releaseHeadlessWeb(isCampus = true)
+        releaseHeadlessWeb(isCampus = false)
     }
 
     private fun openElecNativePage() {
         showCampusSubPage(1)
-        if (!isSyncedToday("elec") && prefs.getString("sessionToken", "").orEmpty().isNotEmpty()) {
+        val sess = prefs.getString("sessionToken", "").orEmpty()
+        val acc = AccountManager.getActiveAccount(this)
+        val hasCreds = !acc?.campusUser.isNullOrBlank() && !acc?.campusPass.isNullOrBlank()
+        if (sess.isEmpty() && !hasCreds) {
+            showNativeLoginDialog(
+                title = "电费充值账号登录",
+                focusCampus = true,
+                afterCampusSuccessStartElec = true
+            )
+            return
+        }
+        if (!isSyncedToday("elec") && sess.isNotEmpty()) {
             startElecAutomation(autoPay = false)
         }
+    }
+
+    private fun openPickupNativePage() {
+        showCampusSubPage(5)
+        if (binding.bottomNav.selectedItemId != R.id.nav_campus) {
+            binding.bottomNav.selectedItemId = R.id.nav_campus
+        }
+    }
+
+    private fun setupPickupDetailUi() {
+        val density = resources.displayMetrics.density
+        fun addServiceRow(container: LinearLayout, dest: PickupLauncherHelper.Destination) {
+            val accentColor = Color.parseColor(dest.accentHex)
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding((14 * density).toInt(), (13 * density).toInt(), (12 * density).toInt(), (13 * density).toInt())
+                background = GradientDrawable().apply {
+                    setColor(ContextCompat.getColor(this@MainActivity, R.color.card_bg))
+                    cornerRadius = 14f * density
+                    setStroke((1 * density).toInt(), ContextCompat.getColor(this@MainActivity, R.color.card_stroke))
+                }
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = (10 * density).toInt() }
+                isClickable = true
+                isFocusable = true
+                contentDescription = "打开${dest.title}"
+                setOnClickListener { PickupLauncherHelper.open(this@MainActivity, dest) }
+            }
+            val badge = TextView(this).apply {
+                text = dest.mark
+                textSize = 17f
+                setTextColor(Color.WHITE)
+                typeface = Typeface.DEFAULT_BOLD
+                gravity = Gravity.CENTER
+                background = GradientDrawable().apply {
+                    setColor(accentColor)
+                    cornerRadius = 10f * density
+                }
+                layoutParams = LinearLayout.LayoutParams((38 * density).toInt(), (38 * density).toInt())
+            }
+            val texts = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding((12 * density).toInt(), 0, (8 * density).toInt(), 0)
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                addView(TextView(this@MainActivity).apply {
+                    text = dest.title
+                    textSize = 15f
+                    typeface = Typeface.DEFAULT_BOLD
+                    setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_main))
+                })
+                addView(TextView(this@MainActivity).apply {
+                    text = dest.subtitle
+                    textSize = 12f
+                    setPadding(0, (2 * density).toInt(), 0, 0)
+                    setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_sub))
+                })
+            }
+            val arrow = TextView(this).apply {
+                text = "›"
+                textSize = 24f
+                setTextColor(accentColor)
+                gravity = Gravity.CENTER
+                layoutParams = LinearLayout.LayoutParams((24 * density).toInt(), (38 * density).toInt())
+            }
+            row.addView(badge)
+            row.addView(texts)
+            row.addView(arrow)
+            container.addView(row)
+        }
+
+        fun addPinButton(container: LinearLayout, dest: PickupLauncherHelper.Destination) {
+            val btn = TextView(this).apply {
+                text = dest.pinLabel
+                textSize = 12.5f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_main))
+                gravity = Gravity.CENTER
+                background = ContextCompat.getDrawable(this@MainActivity, R.drawable.bg_pill)
+                isClickable = true
+                isFocusable = true
+                contentDescription = "将${dest.title}添加到桌面"
+                setOnClickListener { PickupLauncherHelper.pinShortcut(this@MainActivity, dest) }
+            }
+            val lp = LinearLayout.LayoutParams(0, (44 * density).toInt(), 1f).apply {
+                if (container.childCount > 0) marginStart = (8 * density).toInt()
+            }
+            container.addView(btn, lp)
+        }
+
+        binding.listPickupCodeEntries.removeAllViews()
+        listOf(
+            PickupLauncherHelper.Destination.CAINIAO,
+            PickupLauncherHelper.Destination.TAOBAO,
+            PickupLauncherHelper.Destination.PINDUODUO
+        ).forEach { addServiceRow(binding.listPickupCodeEntries, it) }
+
+        binding.listPickupPendingEntries.removeAllViews()
+        listOf(
+            PickupLauncherHelper.Destination.TAOBAO_PENDING,
+            PickupLauncherHelper.Destination.PINDUODUO_PENDING
+        ).forEach { addServiceRow(binding.listPickupPendingEntries, it) }
+
+        binding.rowPickupPinPrimary.removeAllViews()
+        listOf(
+            PickupLauncherHelper.Destination.CAINIAO,
+            PickupLauncherHelper.Destination.TAOBAO,
+            PickupLauncherHelper.Destination.PINDUODUO
+        ).forEach { addPinButton(binding.rowPickupPinPrimary, it) }
+
+        binding.rowPickupPinPending.removeAllViews()
+        listOf(
+            PickupLauncherHelper.Destination.TAOBAO_PENDING,
+            PickupLauncherHelper.Destination.PINDUODUO_PENDING
+        ).forEach { addPinButton(binding.rowPickupPinPending, it) }
     }
 
     private fun openEcardNativePage() {
@@ -3312,6 +4135,7 @@ class MainActivity : AppCompatActivity() {
                         prefs.edit().putString("edu_exams_text", combined).apply()
                         markSyncedToday("edu")
                         refreshEduCenterUiFromPrefs()
+                        renderTodayTab()
                         extractEduInfoIfReady(url, retryCount + 1)
                     }
                     clean.startsWith("QUIZ_DONE:") -> {
@@ -3553,6 +4377,142 @@ class MainActivity : AppCompatActivity() {
             binding.boxActHeader, binding.tvActHeaderTitle, binding.tvActRequireBadge, binding.tvActHeaderStateTag,
             needAct, "需要课外活动", "无需课外活动", "点击右上「同步数据」检测是否需要课外活动"
         )
+        val runLeft = extractRemainingExerciseCount(runHistSum, recs, runReq)
+        val actLeft = extractRemainingExerciseCount(actHistSum, actRecs, actReq)
+        updateCampusHubExerciseRow(
+            rowView = binding.rowCampusHubRunStatus,
+            titleView = binding.tvHubRunTitle,
+            baseTitle = "当日晨跑",
+            finishedTitle = "已完成本学期晨跑",
+            remainingCount = runLeft,
+            recordsRaw = recs,
+            summaryView = binding.tvHubRunSummary,
+            badgeView = binding.tvHubRunBadge,
+            todayRaw = runToday,
+            needFlag = needRun,
+            emptyHint = "点击右上「刷新」同步当日晨跑状态"
+        )
+        updateCampusHubExerciseRow(
+            rowView = binding.rowCampusHubActStatus,
+            titleView = binding.tvHubActTitle,
+            baseTitle = "当日课外活动",
+            finishedTitle = "已完成本学期课外活动",
+            remainingCount = actLeft,
+            recordsRaw = actRecs,
+            summaryView = binding.tvHubActSummary,
+            badgeView = binding.tvHubActBadge,
+            todayRaw = actToday,
+            needFlag = needAct,
+            emptyHint = "点击右上「刷新」同步当日课外活动状态"
+        )
+    }
+
+    private fun extractRemainingExerciseCount(vararg texts: String): Int? {
+        val leftRegex = Regex("""(?:距离打卡完成还有|距离完成还有|还差|剩余)[：:\s]*(\d+)\s*次?""")
+        for (raw in texts) {
+            if (raw.isBlank()) continue
+            val m = leftRegex.find(raw)
+            if (m != null) {
+                return m.groupValues[1].toIntOrNull()
+            }
+        }
+        return null
+    }
+
+    private fun updateCampusHubExerciseRow(
+        rowView: LinearLayout,
+        titleView: TextView,
+        baseTitle: String,
+        finishedTitle: String,
+        remainingCount: Int?,
+        recordsRaw: String,
+        summaryView: TextView,
+        badgeView: TextView,
+        todayRaw: String,
+        needFlag: String,
+        emptyHint: String
+    ) {
+        val density = resources.displayMetrics.density
+        val firstLine = todayRaw.lines().firstOrNull()?.trim().orEmpty()
+        val isSuccess = todayRaw.contains("成功") || todayRaw.contains("合格") ||
+            (todayRaw.contains("已签到") && !todayRaw.contains("未签到"))
+        val hasTodayState = todayRaw.isNotEmpty() && !todayRaw.contains("暂未同步")
+
+        val todayStr = todayTag()
+        val todayInHistory = recordsRaw.contains(todayStr) &&
+            recordsRaw.substringAfter(todayStr).take(90).let { it.contains("成功") || it.contains("合格") }
+        val effectiveLeft = when {
+            remainingCount == null -> null
+            isSuccess && !todayInHistory -> (remainingCount - 1).coerceAtLeast(0)
+            else -> remainingCount
+        }
+
+        val isTermCompleted = effectiveLeft == 0
+        if (isTermCompleted) {
+            titleView.text = finishedTitle
+            titleView.setTextColor(Color.parseColor("#14532D"))
+            rowView.background = GradientDrawable().apply {
+                setColor(Color.parseColor("#DCFCE7"))
+                setStroke((1.5f * density).toInt(), Color.parseColor("#16A34A"))
+                cornerRadius = 14f * density
+            }
+            summaryView.setTextColor(Color.parseColor("#15803D"))
+            summaryView.text = if (isSuccess) firstLine.ifEmpty { "今日已完成签到" } else "本学期目标次数已全部完成"
+            if (isSuccess) {
+                badgeView.visibility = View.VISIBLE
+                badgeView.text = "✓ 已成功"
+                badgeView.setTextColor(Color.parseColor("#15803D"))
+                badgeView.background = GradientDrawable().apply {
+                    setColor(Color.parseColor("#BBF7D0"))
+                    cornerRadius = 10f * density
+                }
+            } else {
+                badgeView.visibility = View.GONE
+            }
+            return
+        }
+
+        rowView.background = ContextCompat.getDrawable(this, R.drawable.bg_pill)
+        titleView.setTextColor(ContextCompat.getColor(this, R.color.text_main))
+        summaryView.setTextColor(ContextCompat.getColor(this, R.color.text_sub))
+        titleView.text = if (effectiveLeft != null) "$baseTitle · 还剩 ${effectiveLeft} 次" else baseTitle
+        badgeView.visibility = View.VISIBLE
+
+        val label: String
+        val bgColor: String
+        val fgColor: String
+        when {
+            isSuccess -> {
+                label = "✓ 已成功"
+                bgColor = "#DCFCE7"
+                fgColor = "#15803D"
+                summaryView.text = firstLine.ifEmpty { "今日已完成签到" }
+            }
+            needFlag == "no" -> {
+                label = "免参与"
+                bgColor = "#E2E8F0"
+                fgColor = "#475569"
+                summaryView.text = firstLine.ifEmpty { "本学期无需参与" }
+            }
+            hasTodayState -> {
+                label = "未成功"
+                bgColor = "#FEF3C7"
+                fgColor = "#B45309"
+                summaryView.text = firstLine
+            }
+            else -> {
+                label = "待同步"
+                bgColor = "#EEF2FF"
+                fgColor = "#4F46E5"
+                summaryView.text = emptyHint
+            }
+        }
+        badgeView.text = label
+        badgeView.setTextColor(Color.parseColor(fgColor))
+        badgeView.background = GradientDrawable().apply {
+            setColor(Color.parseColor(bgColor))
+            cornerRadius = 10f * density
+        }
     }
 
     private fun buildHistoryCountSummary(raw: String): String {
@@ -3567,6 +4527,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun syncMorningRunHeadless(force: Boolean) {
+        morningRunAuthRetried = false
         if (!force && isSyncedToday("morning_run") && prefs.getString("run_req_text", "").orEmpty().isNotEmpty()
             && !prefs.getString("run_req_text", "").orEmpty().contains("学生首页")
         ) {
@@ -3854,7 +4815,7 @@ class MainActivity : AppCompatActivity() {
             ?.ifEmpty { prefs.getString("campusCookie", "").orEmpty() }
             ?: prefs.getString("campusCookie", "").orEmpty()
         if (!hasCreds && sessTok.isEmpty()) {
-            Toast.makeText(this, "请先填一下掌上账号密码与宿舍信息", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "请先填一下电费充值账号密码与宿舍信息", Toast.LENGTH_SHORT).show()
             showElecAccountSetupDialog(afterSaveStartAuto = true)
             return
         }
@@ -3869,7 +4830,14 @@ class MainActivity : AppCompatActivity() {
 
         binding.tvHeroRoom.text = "$fullRoom 宿舍"
         binding.tvHeroElecPower.text = if (autoPay) "下单中..." else "查询中..."
-        binding.tvElecMatchedTip.text = "正在极速连接电费通道「${elecAutoTargetKeywords.joinToString("/")}」(${fullRoom})..."
+        binding.tvElecMatchedTip.text = if (autoPay) {
+            "正在加载微信收银台... 第一次使用等待时间较长，请耐心稍候"
+        } else {
+            "正在极速连接电费通道「${elecAutoTargetKeywords.joinToString("/")}」(${fullRoom})..."
+        }
+        if (autoPay) {
+            showElecPayLoadingDialog()
+        }
         android.util.Log.i("HygxyElec", "start autoPay=$autoPay merId=$elecAutoTargetMerId room=$fullRoom amt=$amt hasSess=${sessTok.isNotEmpty()}")
 
         if (sessTok.isNotEmpty()) {
@@ -3979,7 +4947,7 @@ class MainActivity : AppCompatActivity() {
             elecAutoActive = false
             releaseHeadlessWebViews()
             refreshSessionStatusUi()
-            binding.tvElecMatchedTip.text = "后台操作超时，请核对掌上账号密码或宿舍信息后重试"
+            binding.tvElecMatchedTip.text = "后台操作超时，请核对电费充值账号密码或宿舍信息后重试"
             Toast.makeText(this, "电费后台同步超时，请检查账号密码或楼号是否正确", Toast.LENGTH_LONG).show()
             return
         }
@@ -4045,6 +5013,18 @@ class MainActivity : AppCompatActivity() {
                 window.__hygxyLastLoginTs = nowTs;
                 if (uEl.value !== cu) setVal(uEl, cu);
                 if (pEl.value !== cp) setVal(pEl, cp);
+                var toastTxt = '';
+                try {
+                  var els = document.querySelectorAll('.am-toast-text, .ant-message, .ant-message-notice, [role="alert"], .error-tip, .err-msg');
+                  for (var ei = 0; ei < els.length; ei++) {
+                    var et = (els[ei].innerText || '').trim();
+                    if (et) toastTxt += ' ' + et;
+                  }
+                } catch(e) {}
+                var errMatch = (toastTxt + ' ' + txt).match(/(密码错误|密码不正确|密码有误|手机号或密码[^。\n]{0,16}|账号或密码[^。\n]{0,16}|用户名或密码[^。\n]{0,16}|账号不存在|用户不存在|登录失败[^。\n]{0,16})/);
+                if (window.__hygxyLastLoginTs && errMatch) {
+                  return 'LOGIN_ERR:' + errMatch[1];
+                }
                 Array.from(document.querySelectorAll('input[type="checkbox"], .ant-checkbox-input, .am-checkbox-input')).forEach(function(cb){
                   try { if (!cb.checked) cb.click(); } catch(e) {}
                 });
@@ -4183,18 +5163,24 @@ class MainActivity : AppCompatActivity() {
 
         binding.webCampus.evaluateJavascript(js) { raw ->
             val res = raw?.trim()?.trim('"')?.replace("\\\"", "\"") ?: ""
+            if (res.startsWith("LOGIN_ERR:")) {
+                notifyCampusPasswordError(res.removePrefix("LOGIN_ERR:").trim())
+                return@evaluateJavascript
+            }
             if (res == "NEED_CREDS") {
                 elecAutoActive = false
-                releaseHeadlessWebViews()
+                dismissElecPayLoadingDialog()
+                releaseHeadlessWeb(isCampus = true)
                 refreshSessionStatusUi()
-                Toast.makeText(this, "请填写掌上校园账号密码", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "请填写电费充值账号密码", Toast.LENGTH_SHORT).show()
                 showElecAccountSetupDialog(afterSaveStartAuto = true)
                 return@evaluateJavascript
             }
             if (res.startsWith("PAY_URL:")) {
                 val pUrl = res.removePrefix("PAY_URL:").trim()
                 elecAutoActive = false
-                releaseHeadlessWebViews()
+                dismissElecPayLoadingDialog()
+                releaseHeadlessWeb(isCampus = true)
                 refreshSessionStatusUi()
                 openCashierDialog(pUrl, null)
                 return@evaluateJavascript
@@ -4263,7 +5249,7 @@ class MainActivity : AppCompatActivity() {
             })();
             """.trimIndent()
         } else {
-            val allowAutoSubmit = url.contains("cas-new.hau.edu.cn") &&
+            val allowAutoSubmit = (url.contains("cas-new.hau.edu.cn") || url.contains("/cas/login") || url.contains("sso/login")) &&
                 (System.currentTimeMillis() - lastCasAutoSubmitMs > 8000L) &&
                 u.isNotBlank() && p.isNotBlank()
             if (allowAutoSubmit) lastCasAutoSubmitMs = System.currentTimeMillis()
@@ -4287,10 +5273,25 @@ class MainActivity : AppCompatActivity() {
               }
               var uVal = ${JSONObject.quote(u)}, pVal = ${JSONObject.quote(p)};
               if (uVal && pVal) {
+                var errTxt = '';
+                try {
+                  var eEl = document.querySelector('#msg, .errors, .alert-danger, .alert, [class*="error"], [class*="err"]');
+                  if (eEl) errTxt = (eEl.innerText || '').trim();
+                } catch(e) {}
+                var bodyStr = (document.body && document.body.innerText) || '';
+                var errM = (errTxt + ' ' + bodyStr).match(/(用户名或密码[^。\n]{0,16}|账号或密码[^。\n]{0,16}|密码错误|密码有误|密码不正确|认证失败|登录失败[^。\n]{0,16}|验证码错误|账号已锁定|无效凭证)/);
+                if (${if (portalLoginSubmitted) "true" else "false"} && errM) {
+                  HygxyEduBridge.onPortalLoginError(errM[1]);
+                  return;
+                }
                 var setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
-                if (!uEl.value) { setter.call(uEl, uVal); uEl.dispatchEvent(new Event('input', {bubbles:true})); }
-                if (!pEl.value) { setter.call(pEl, pVal); pEl.dispatchEvent(new Event('input', {bubbles:true})); }
-                var hasErr = (document.body.innerText || '').indexOf('错误') !== -1 || (document.body.innerText || '').indexOf('失败') !== -1;
+                if (${if (portalLoginVerifying) "true" else "false"} || !uEl.value) {
+                  setter.call(uEl, uVal); uEl.dispatchEvent(new Event('input', {bubbles:true}));
+                }
+                if (${if (portalLoginVerifying) "true" else "false"} || !pEl.value) {
+                  setter.call(pEl, pVal); pEl.dispatchEvent(new Event('input', {bubbles:true}));
+                }
+                var hasErr = !!errM;
                 if (${if (allowAutoSubmit) "true" else "false"} && !hasErr) {
                   setTimeout(function(){
                     var btns = Array.from(document.querySelectorAll('button, input[type="submit"], div'));
@@ -4298,7 +5299,10 @@ class MainActivity : AppCompatActivity() {
                       var t = (b.innerText || b.value || '').trim();
                       return (t === '登录' || t === '登 录') && b.offsetParent !== null;
                     });
-                    if (lb) lb.click();
+                    if (lb) {
+                      HygxyEduBridge.onPortalLoginSubmitted();
+                      lb.click();
+                    }
                   }, 450);
                 }
               }
@@ -4342,7 +5346,7 @@ class MainActivity : AppCompatActivity() {
             }
             val tv = TextView(this).apply {
                 text = (if (isCur) "✓ [当前] " else "") + acc.displayTitle() +
-                    "\n官网: ${acc.portalUser.ifEmpty { "未填" }}  掌上: ${acc.campusUser.ifEmpty { "未填" }}"
+                    "\n官网: ${acc.portalUser.ifEmpty { "未填" }}  电费: ${acc.campusUser.ifEmpty { "未填" }}"
                 textSize = 12f
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
                 setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_main))
@@ -4371,8 +5375,8 @@ class MainActivity : AppCompatActivity() {
         val etLabel = styledEditText("账号备注（如：室友/本人）")
         val etPortalU = styledEditText("官网学号（用于课表/一卡通/晨跑）")
         val etPortalP = styledEditText("官网密码", isPassword = true)
-        val etCampusU = styledEditText("掌上校园账号（用于电费）")
-        val etCampusP = styledEditText("掌上校园密码", isPassword = true)
+        val etCampusU = styledEditText("电费充值账号（手机号）")
+        val etCampusP = styledEditText("电费充值密码", isPassword = true)
         wrap.addView(etLabel); wrap.addView(etPortalU); wrap.addView(etPortalP); wrap.addView(etCampusU); wrap.addView(etCampusP)
 
         buildRoundedDialog("添加并切换他人账号（记住密码）", wrap, "保存并切换登录") {
@@ -4406,6 +5410,8 @@ class MainActivity : AppCompatActivity() {
             .remove("saved_balance")
             .remove("ecard_balance")
             .remove("ecard_records_text")
+            .remove("edu_exams_text")
+            .remove("sync_date_edu")
             .apply()
         ScheduleManager.clearCourses(this)
         renderSavedAccounts()
@@ -4413,8 +5419,15 @@ class MainActivity : AppCompatActivity() {
         renderTodayTab()
         refreshSessionStatusUi()
         refreshEcardUiFromPrefs()
-        Toast.makeText(this, "已切换为「${acc.displayTitle()}」，请完成登录", Toast.LENGTH_SHORT).show()
-        startLoginWizard()
+        Toast.makeText(this, "已切换为「${acc.displayTitle()}」", Toast.LENGTH_SHORT).show()
+        val hasPortal = acc.portalUser.isNotBlank() && acc.portalPass.isNotBlank()
+        val hasCampus = acc.campusUser.isNotBlank() && acc.campusPass.isNotBlank()
+        if (!hasPortal && !hasCampus) {
+            startLoginWizard()
+        } else {
+            if (hasCampus) verifyCampusLoginHeadless(startElecAfter = binding.etAccountNo.text?.isNotBlank() == true, forceResetSession = true)
+            if (hasPortal) verifyPortalLoginHeadless(forceResetSession = true)
+        }
     }
 
     // ==================== 上课前系统通知 ====================
@@ -4618,19 +5631,26 @@ class MainActivity : AppCompatActivity() {
             binding.cardCampusPortalHub.setCardBackgroundColor(ContextCompat.getColor(this, R.color.card_bg))
             binding.cardCampusPortalHub.strokeColor = ContextCompat.getColor(this, R.color.card_stroke)
         }
+
+        val c4 = prefs.getString("bubble_color_4", "").orEmpty()
+        binding.cardPickupEntry.background = if (c4.isNotEmpty()) {
+            try { makeBubbleGrad(Color.parseColor(c4)) } catch (_: Exception) { ContextCompat.getDrawable(this, R.drawable.bg_pickup_gradient) }
+        } else {
+            ContextCompat.getDrawable(this, R.drawable.bg_pickup_gradient)
+        }
     }
 
     private fun showBubbleColorDialog(initialTab: Int) {
         val density = resources.displayMetrics.density
-        var activeIdx = initialTab.coerceIn(0, 2)
-        val keys = arrayOf("bubble_color_1", "bubble_color_2", "bubble_color_3")
-        val names = arrayOf("电费气泡", "校园卡气泡", "教务·晨跑气泡")
-        val defaults = arrayOf("#2563EB", "#10B981", "#64748B")
-        val workingColors = IntArray(3) { i ->
+        var activeIdx = initialTab.coerceIn(0, 3)
+        val keys = arrayOf("bubble_color_1", "bubble_color_2", "bubble_color_3", "bubble_color_4")
+        val names = arrayOf("电费", "校园卡", "教务·晨跑", "快递取件")
+        val defaults = arrayOf("#2563EB", "#10B981", "#64748B", "#F97316")
+        val workingColors = IntArray(4) { i ->
             val saved = prefs.getString(keys[i], "").orEmpty().ifEmpty { defaults[i] }
             try { Color.parseColor(saved) } catch (_: Exception) { Color.parseColor(defaults[i]) }
         }
-        val customized = BooleanArray(3) { i -> prefs.getString(keys[i], "").orEmpty().isNotEmpty() }
+        val customized = BooleanArray(4) { i -> prefs.getString(keys[i], "").orEmpty().isNotEmpty() }
 
         val wrap = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val tabRow = LinearLayout(this).apply {
@@ -4699,7 +5719,7 @@ class MainActivity : AppCompatActivity() {
                 gravity = Gravity.CENTER
                 setPadding(0, (8 * density).toInt(), 0, (8 * density).toInt())
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                    if (i < 2) marginEnd = (6 * density).toInt()
+                    if (i < names.lastIndex) marginEnd = (6 * density).toInt()
                 }
                 setOnClickListener {
                     activeIdx = i
@@ -4780,7 +5800,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val btnReset = TextView(this).apply {
-            text = "恢复三个气泡默认配色"
+            text = "恢复四个气泡默认配色"
             textSize = 12f
             gravity = Gravity.CENTER
             setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_sub))
@@ -4790,8 +5810,8 @@ class MainActivity : AppCompatActivity() {
                 topMargin = (8 * density).toInt()
             }
             setOnClickListener {
-                prefs.edit().remove("bubble_color_1").remove("bubble_color_2").remove("bubble_color_3").apply()
-                for (i in 0..2) {
+                prefs.edit().remove("bubble_color_1").remove("bubble_color_2").remove("bubble_color_3").remove("bubble_color_4").apply()
+                for (i in 0..3) {
                     workingColors[i] = Color.parseColor(defaults[i])
                     customized[i] = false
                 }
@@ -4812,7 +5832,7 @@ class MainActivity : AppCompatActivity() {
 
         buildRoundedDialog("自定义校园服务气泡颜色", wrap, "保存并应用", "取消") {
             val ed = prefs.edit()
-            for (i in 0..2) {
+            for (i in 0..3) {
                 if (customized[i]) {
                     ed.putString(keys[i], String.format("#%06X", 0xFFFFFF and workingColors[i]))
                 }
@@ -4843,8 +5863,87 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun showElecPayLoadingDialog() {
+        dismissElecPayLoadingDialog()
+        if (isFinishing || isDestroyed) return
+        val density = resources.displayMetrics.density
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding((22 * density).toInt(), (24 * density).toInt(), (22 * density).toInt(), (20 * density).toInt())
+            background = GradientDrawable().apply {
+                setColor(ContextCompat.getColor(this@MainActivity, R.color.card_bg))
+                setStroke((1 * density).toInt(), ContextCompat.getColor(this@MainActivity, R.color.card_stroke))
+                cornerRadius = 22f * density
+            }
+        }
+        card.addView(android.widget.ProgressBar(this).apply {
+            isIndeterminate = true
+            layoutParams = LinearLayout.LayoutParams((42 * density).toInt(), (42 * density).toInt()).apply {
+                bottomMargin = (14 * density).toInt()
+            }
+        })
+        card.addView(TextView(this).apply {
+            text = "正在加载微信收银台..."
+            textSize = 16f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_main))
+            gravity = Gravity.CENTER
+        })
+        card.addView(TextView(this).apply {
+            text = "第一次使用连接充值通道等待时间可能较长，请耐心等候"
+            textSize = 12.5f
+            setLineSpacing(4f, 1.15f)
+            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_sub))
+            gravity = Gravity.CENTER
+            setPadding(0, (6 * density).toInt(), 0, 0)
+        })
+        val dlg = AlertDialog.Builder(this).setView(card).create()
+        dlg.window?.setBackgroundDrawableResource(android.R.color.transparent)
+        dlg.setCanceledOnTouchOutside(false)
+        dlg.setOnCancelListener {
+            binding.webCampus.removeCallbacks(elecPayTimeoutRunnable)
+            elecAutoActive = false
+            elecPayLoadingDialog = null
+        }
+        elecPayLoadingDialog = dlg
+        dlg.show()
+        binding.webCampus.removeCallbacks(elecPayTimeoutRunnable)
+        binding.webCampus.postDelayed(elecPayTimeoutRunnable, 6000L)
+    }
+
+    private fun dismissElecPayLoadingDialog() {
+        binding.webCampus.removeCallbacks(elecPayTimeoutRunnable)
+        try {
+            elecPayLoadingDialog?.dismiss()
+        } catch (_: Exception) {
+        }
+        elecPayLoadingDialog = null
+    }
+
+    private fun onElecPayLoadTimeout() {
+        if (!elecAutoActive || !elecAutoPay) return
+        elecAutoActive = false
+        binding.webCampus.removeCallbacks(elecAutoRunnable)
+        dismissElecPayLoadingDialog()
+        releaseHeadlessWeb(isCampus = true)
+        if (isFinishing || isDestroyed) return
+        val savedPower = prefs.getString("saved_power", "").orEmpty().ifEmpty { "-- 度" }
+        binding.tvHeroElecPower.text = savedPower
+        binding.tvElecMatchedTip.text = "加载超时，请刷新电量再点充值"
+        showRoundedMessageDialog(
+            title = "加载超时",
+            message = "充值页面加载已超过 6 秒，请先点击「刷新电量」后再点充值。",
+            posText = "刷新电量",
+            negText = "知道了"
+        ) {
+            startElecAutomation(autoPay = false)
+        }
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
     private fun openCashierDialog(payUrl: String?, payHtml: String?) {
+        dismissElecPayLoadingDialog()
         val density = resources.displayMetrics.density
         var dlgRef: AlertDialog? = null
         val wrap = LinearLayout(this).apply {

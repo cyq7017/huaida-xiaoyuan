@@ -38,7 +38,7 @@
             android:layout_weight="1"
             android:ellipsize="end"
             android:maxLines="1"
-            android:text="淮阴工学院"
+            android:text="淮安大学 · 教务系统"
             android:textColor="@color/text_main"
             android:textSize="14sp"
             android:textStyle="bold" />
@@ -64,7 +64,7 @@
             android:background="@drawable/bg_pill"
             android:gravity="center"
             android:paddingHorizontal="10dp"
-            android:text="切到掌上"
+            android:text="切到电费"
             android:textColor="@color/text_main"
             android:textSize="11sp" />
 
@@ -306,7 +306,7 @@
                     android:layout_marginTop="8dp"
                     android:orientation="vertical" />
 
-                <!-- 作业与待办 -->
+                <!-- 考试通知（来自教务系统考试安排查询） -->
                 <LinearLayout
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
@@ -318,24 +318,76 @@
                         android:layout_width="0dp"
                         android:layout_height="wrap_content"
                         android:layout_weight="1"
-                        android:text="作业与待办"
+                        android:text="考试通知"
                         android:textColor="@color/text_main"
                         android:textSize="15sp"
                         android:textStyle="bold" />
 
                     <TextView
-                        android:id="@+id/btnAddTodo"
-                        android:layout_width="32dp"
+                        android:id="@+id/btnRefreshTodayExam"
+                        android:layout_width="wrap_content"
+                        android:layout_height="28dp"
+                        android:layout_marginEnd="6dp"
+                        android:background="@drawable/bg_pill"
+                        android:gravity="center"
+                        android:paddingHorizontal="10dp"
+                        android:text="刷新"
+                        android:textColor="@color/primary"
+                        android:textSize="11sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:id="@+id/btnTodayExamDetail"
+                        android:layout_width="wrap_content"
                         android:layout_height="28dp"
                         android:background="@drawable/bg_pill"
                         android:gravity="center"
-                        android:text="+"
-                        android:textColor="@color/text_main"
-                        android:textSize="18sp" />
+                        android:paddingHorizontal="10dp"
+                        android:text="考试安排 ›"
+                        android:textColor="@color/text_sub"
+                        android:textSize="11sp"
+                        android:textStyle="bold" />
                 </LinearLayout>
 
                 <LinearLayout
-                    android:id="@+id/listTodos"
+                    android:id="@+id/listTodayExams"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:orientation="vertical" />
+
+                <!-- 待取快递通知（菜鸟/淘宝/拼多多取件直达） -->
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="14dp"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <TextView
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:text="待取快递"
+                        android:textColor="@color/text_main"
+                        android:textSize="15sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:id="@+id/btnTodayPickupDetail"
+                        android:layout_width="wrap_content"
+                        android:layout_height="28dp"
+                        android:background="@drawable/bg_pill"
+                        android:gravity="center"
+                        android:paddingHorizontal="10dp"
+                        android:text="全部取件 ›"
+                        android:textColor="@color/primary"
+                        android:textSize="11sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
+
+                <LinearLayout
+                    android:id="@+id/listTodayPickup"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="8dp"
@@ -471,7 +523,7 @@
                         android:textStyle="bold" />
                 </LinearLayout>
 
-                <!-- 校园一级页：保持极简三气泡（电费卡 + 一卡通卡 + 教务与晨跑卡） -->
+                <!-- 校园一级页：四气泡（电费卡 + 一卡通卡 + 教务与晨跑卡 + 快递取件卡） -->
                 <LinearLayout
                     android:id="@+id/layoutCampusLevel1"
                     android:layout_width="match_parent"
@@ -501,7 +553,7 @@
                                 android:background="@drawable/bg_glass_capsule"
                                 android:paddingHorizontal="10dp"
                                 android:paddingVertical="4dp"
-                                android:text="● 掌上未就绪"
+                                android:text="● 电费充值未就绪"
                                 android:textColor="#FFFFFF"
                                 android:textSize="11sp" />
 
@@ -663,7 +715,7 @@
                             android:textSize="12sp" />
                     </LinearLayout>
 
-                    <!-- 气泡 3: 教务系统 + 阳光晨跑聚合卡 -->
+                    <!-- 气泡 3: 教务系统 + 当日晨跑与课外活动状态卡 -->
                     <com.google.android.material.card.MaterialCardView
                         android:id="@+id/cardCampusPortalHub"
                         android:layout_width="match_parent"
@@ -681,88 +733,267 @@
                             android:orientation="vertical"
                             android:padding="16dp">
 
-                            <TextView
-                                android:layout_width="wrap_content"
+                            <LinearLayout
+                                android:layout_width="match_parent"
                                 android:layout_height="wrap_content"
-                                android:text="教务系统 · 晨跑与课外活动"
-                                android:textColor="@color/text_main"
-                                android:textSize="16sp"
-                                android:textStyle="bold" />
+                                android:gravity="center_vertical"
+                                android:orientation="horizontal">
+
+                                <TextView
+                                    android:layout_width="0dp"
+                                    android:layout_height="wrap_content"
+                                    android:layout_weight="1"
+                                    android:text="教务系统 · 晨跑与课外活动"
+                                    android:textColor="@color/text_main"
+                                    android:textSize="16sp"
+                                    android:textStyle="bold" />
+
+                                <TextView
+                                    android:id="@+id/btnCampusRefreshRun"
+                                    android:layout_width="wrap_content"
+                                    android:layout_height="28dp"
+                                    android:layout_marginEnd="6dp"
+                                    android:background="@drawable/bg_pill"
+                                    android:gravity="center"
+                                    android:paddingHorizontal="10dp"
+                                    android:text="刷新"
+                                    android:textColor="@color/primary"
+                                    android:textSize="11sp"
+                                    android:textStyle="bold" />
+
+                                <TextView
+                                    android:id="@+id/btnEduHome"
+                                    android:layout_width="wrap_content"
+                                    android:layout_height="28dp"
+                                    android:background="@drawable/bg_pill"
+                                    android:gravity="center"
+                                    android:paddingHorizontal="10dp"
+                                    android:text="教务中心 ›"
+                                    android:textColor="@color/text_main"
+                                    android:textSize="11sp"
+                                    android:textStyle="bold" />
+                            </LinearLayout>
 
                             <TextView
                                 android:id="@+id/tvPortalStatus"
                                 android:layout_width="wrap_content"
                                 android:layout_height="wrap_content"
                                 android:layout_marginTop="3dp"
-                                android:text="原生读数 · 当天只同步一次（支持手动刷新）"
+                                android:text="原生读数 · 当天只同步一次（点此进教务与晨跑二级页）"
                                 android:textColor="@color/text_sub"
                                 android:textSize="12sp" />
 
                             <LinearLayout
+                                android:id="@+id/rowCampusHubRunStatus"
                                 android:layout_width="match_parent"
                                 android:layout_height="wrap_content"
-                                android:layout_marginTop="12dp"
-                                android:orientation="horizontal">
+                                android:layout_marginTop="10dp"
+                                android:background="@drawable/bg_pill"
+                                android:gravity="center_vertical"
+                                android:orientation="horizontal"
+                                android:paddingHorizontal="12dp"
+                                android:paddingVertical="10dp">
+
+                                <LinearLayout
+                                    android:layout_width="0dp"
+                                    android:layout_height="wrap_content"
+                                    android:layout_weight="1"
+                                    android:orientation="vertical">
+
+                                    <TextView
+                                        android:id="@+id/tvHubRunTitle"
+                                        android:layout_width="wrap_content"
+                                        android:layout_height="wrap_content"
+                                        android:ellipsize="end"
+                                        android:maxLines="1"
+                                        android:text="当日晨跑"
+                                        android:textColor="@color/text_main"
+                                        android:textSize="13.5sp"
+                                        android:textStyle="bold" />
+
+                                    <TextView
+                                        android:id="@+id/tvHubRunSummary"
+                                        android:layout_width="wrap_content"
+                                        android:layout_height="wrap_content"
+                                        android:layout_marginTop="2dp"
+                                        android:ellipsize="end"
+                                        android:maxLines="1"
+                                        android:text="点击右上「刷新」同步当日状态"
+                                        android:textColor="@color/text_sub"
+                                        android:textSize="11.5sp" />
+                                </LinearLayout>
 
                                 <TextView
-                                    android:id="@+id/btnEduSchedule"
-                                    android:layout_width="0dp"
-                                    android:layout_height="44dp"
-                                    android:layout_marginEnd="6dp"
-                                    android:layout_weight="1"
-                                    android:background="@drawable/bg_pill"
-                                    android:gravity="center"
-                                    android:text="学期理论课表"
-                                    android:textColor="@color/text_main"
-                                    android:textSize="12sp"
-                                    android:textStyle="bold" />
-
-                                <TextView
-                                    android:id="@+id/btnEduExam"
-                                    android:layout_width="0dp"
-                                    android:layout_height="44dp"
-                                    android:layout_weight="1"
-                                    android:background="@drawable/bg_pill"
-                                    android:gravity="center"
-                                    android:text="考试安排"
-                                    android:textColor="@color/text_main"
-                                    android:textSize="12sp"
+                                    android:id="@+id/tvHubRunBadge"
+                                    android:layout_width="wrap_content"
+                                    android:layout_height="wrap_content"
+                                    android:paddingHorizontal="10dp"
+                                    android:paddingVertical="4dp"
+                                    android:text="待同步"
+                                    android:textSize="11.5sp"
                                     android:textStyle="bold" />
                             </LinearLayout>
 
                             <LinearLayout
+                                android:id="@+id/rowCampusHubActStatus"
                                 android:layout_width="match_parent"
                                 android:layout_height="wrap_content"
                                 android:layout_marginTop="8dp"
-                                android:orientation="horizontal">
+                                android:background="@drawable/bg_pill"
+                                android:gravity="center_vertical"
+                                android:orientation="horizontal"
+                                android:paddingHorizontal="12dp"
+                                android:paddingVertical="10dp">
+
+                                <LinearLayout
+                                    android:layout_width="0dp"
+                                    android:layout_height="wrap_content"
+                                    android:layout_weight="1"
+                                    android:orientation="vertical">
+
+                                    <TextView
+                                        android:id="@+id/tvHubActTitle"
+                                        android:layout_width="wrap_content"
+                                        android:layout_height="wrap_content"
+                                        android:ellipsize="end"
+                                        android:maxLines="1"
+                                        android:text="当日课外活动"
+                                        android:textColor="@color/text_main"
+                                        android:textSize="13.5sp"
+                                        android:textStyle="bold" />
+
+                                    <TextView
+                                        android:id="@+id/tvHubActSummary"
+                                        android:layout_width="wrap_content"
+                                        android:layout_height="wrap_content"
+                                        android:layout_marginTop="2dp"
+                                        android:ellipsize="end"
+                                        android:maxLines="1"
+                                        android:text="点击右上「刷新」同步当日状态"
+                                        android:textColor="@color/text_sub"
+                                        android:textSize="11.5sp" />
+                                </LinearLayout>
 
                                 <TextView
-                                    android:id="@+id/btnMorningRun"
-                                    android:layout_width="0dp"
-                                    android:layout_height="44dp"
-                                    android:layout_marginEnd="6dp"
-                                    android:layout_weight="1"
-                                    android:background="@drawable/bg_pill"
-                                    android:gravity="center"
-                                    android:text="阳光晨跑·活动"
-                                    android:textColor="@color/text_main"
-                                    android:textSize="12sp"
-                                    android:textStyle="bold" />
-
-                                <TextView
-                                    android:id="@+id/btnEduHome"
-                                    android:layout_width="0dp"
-                                    android:layout_height="44dp"
-                                    android:layout_weight="1"
-                                    android:background="@drawable/bg_pill"
-                                    android:gravity="center"
-                                    android:text="教务中心读数"
-                                    android:textColor="@color/primary"
-                                    android:textSize="12sp"
+                                    android:id="@+id/tvHubActBadge"
+                                    android:layout_width="wrap_content"
+                                    android:layout_height="wrap_content"
+                                    android:paddingHorizontal="10dp"
+                                    android:paddingVertical="4dp"
+                                    android:text="待同步"
+                                    android:textSize="11.5sp"
                                     android:textStyle="bold" />
                             </LinearLayout>
                         </LinearLayout>
                     </com.google.android.material.card.MaterialCardView>
+
+                    <!-- 气泡 4: 快递取件（菜鸟 / 淘宝 / 拼多多一键取件与待取查看） -->
+                    <LinearLayout
+                        android:id="@+id/cardPickupEntry"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="14dp"
+                        android:background="@drawable/bg_pickup_gradient"
+                        android:minHeight="148dp"
+                        android:orientation="vertical"
+                        android:padding="18dp">
+
+                        <LinearLayout
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:gravity="center_vertical"
+                            android:orientation="horizontal">
+
+                            <TextView
+                                android:layout_width="0dp"
+                                android:layout_height="wrap_content"
+                                android:layout_weight="1"
+                                android:ellipsize="end"
+                                android:maxLines="1"
+                                android:text="快递取件 · 一键直达"
+                                android:textColor="#FFFFFF"
+                                android:textSize="15sp"
+                                android:textStyle="bold" />
+
+                            <TextView
+                                android:id="@+id/btnEnterPickupPage"
+                                android:layout_width="wrap_content"
+                                android:layout_height="28dp"
+                                android:background="@drawable/bg_glass_capsule"
+                                android:gravity="center"
+                                android:paddingHorizontal="12dp"
+                                android:text="取件码 ›"
+                                android:textColor="#FFFFFF"
+                                android:textSize="11sp"
+                                android:textStyle="bold" />
+                        </LinearLayout>
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="10dp"
+                            android:text="不用再翻三个 App"
+                            android:textColor="#FFFFFF"
+                            android:textSize="20sp"
+                            android:textStyle="bold" />
+
+                        <TextView
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="3dp"
+                            android:text="快速出示取件身份码，查看淘宝与拼多多待取快递"
+                            android:textColor="#E6FFFFFF"
+                            android:textSize="12sp" />
+
+                        <LinearLayout
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="12dp"
+                            android:orientation="horizontal">
+
+                            <TextView
+                                android:id="@+id/btnBubblePickupCainiao"
+                                android:layout_width="0dp"
+                                android:layout_height="34dp"
+                                android:layout_marginEnd="6dp"
+                                android:layout_weight="1"
+                                android:background="@drawable/bg_glass_capsule"
+                                android:gravity="center"
+                                android:text="菜鸟码"
+                                android:textColor="#FFFFFF"
+                                android:textSize="11.5sp"
+                                android:textStyle="bold" />
+
+                            <TextView
+                                android:id="@+id/btnBubblePickupTaobao"
+                                android:layout_width="0dp"
+                                android:layout_height="34dp"
+                                android:layout_marginEnd="6dp"
+                                android:layout_weight="1"
+                                android:background="@drawable/bg_glass_capsule"
+                                android:ellipsize="end"
+                                android:gravity="center"
+                                android:maxLines="1"
+                                android:text="淘宝取件码"
+                                android:textColor="#FFFFFF"
+                                android:textSize="11sp"
+                                android:textStyle="bold" />
+
+                            <TextView
+                                android:id="@+id/btnBubblePickupPdd"
+                                android:layout_width="0dp"
+                                android:layout_height="34dp"
+                                android:layout_weight="1"
+                                android:background="@drawable/bg_glass_capsule"
+                                android:ellipsize="end"
+                                android:gravity="center"
+                                android:maxLines="1"
+                                android:text="拼多多取件码"
+                                android:textColor="#FFFFFF"
+                                android:textSize="11sp"
+                                android:textStyle="bold" />
+                        </LinearLayout>
+                    </LinearLayout>
                 </LinearLayout>
 
                 <!-- 校园二级页 A：宿舍电费详情与原生充值页 -->
@@ -804,7 +1035,7 @@
                             android:background="@drawable/bg_pill"
                             android:gravity="center"
                             android:paddingHorizontal="12dp"
-                            android:text="掌上账号设置"
+                            android:text="电费充值账号设置"
                             android:textColor="@color/primary"
                             android:textSize="12sp"
                             android:textStyle="bold" />
@@ -1884,6 +2115,38 @@
                         </LinearLayout>
                     </LinearLayout>
 
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="12dp"
+                        android:orientation="horizontal">
+
+                        <TextView
+                            android:id="@+id/btnEduSchedule"
+                            android:layout_width="0dp"
+                            android:layout_height="44dp"
+                            android:layout_marginEnd="8dp"
+                            android:layout_weight="1"
+                            android:background="@drawable/bg_pill"
+                            android:gravity="center"
+                            android:text="学期理论课表"
+                            android:textColor="@color/text_main"
+                            android:textSize="12.5sp"
+                            android:textStyle="bold" />
+
+                        <TextView
+                            android:id="@+id/btnEduExam"
+                            android:layout_width="0dp"
+                            android:layout_height="44dp"
+                            android:layout_weight="1"
+                            android:background="@drawable/bg_pill"
+                            android:gravity="center"
+                            android:text="考试安排"
+                            android:textColor="@color/primary"
+                            android:textSize="12.5sp"
+                            android:textStyle="bold" />
+                    </LinearLayout>
+
                     <com.google.android.material.card.MaterialCardView
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
@@ -1941,6 +2204,152 @@
                                 android:textSize="12sp" />
                         </LinearLayout>
                     </com.google.android.material.card.MaterialCardView>
+                </LinearLayout>
+
+                <!-- 校园二级页 5: 快递取件原生页面（菜鸟 / 淘宝 / 拼多多身份码 + 待取列表 + 桌面快捷方式） -->
+                <LinearLayout
+                    android:id="@+id/layoutCampusPickupDetail"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="12dp"
+                    android:orientation="vertical"
+                    android:visibility="gone">
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:gravity="center_vertical"
+                        android:orientation="horizontal">
+
+                        <TextView
+                            android:id="@+id/btnBackFromPickup"
+                            android:layout_width="wrap_content"
+                            android:layout_height="34dp"
+                            android:background="@drawable/bg_pill"
+                            android:gravity="center"
+                            android:paddingHorizontal="14dp"
+                            android:text="‹ 返回校园服务"
+                            android:textColor="@color/text_main"
+                            android:textSize="12sp"
+                            android:textStyle="bold" />
+
+                        <Space
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1" />
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="纯本地深链直达"
+                            android:textColor="@color/text_sub"
+                            android:textSize="11.5sp" />
+                    </LinearLayout>
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="12dp"
+                        android:background="@drawable/bg_pickup_gradient"
+                        android:orientation="vertical"
+                        android:padding="20dp">
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="快递取件 · 不用再翻三个 App"
+                            android:textColor="#FFFFFFFF"
+                            android:textSize="17sp"
+                            android:textStyle="bold" />
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="6dp"
+                            android:text="快速打开菜鸟/淘宝/拼多多取件码，也能直接查看待取快递。"
+                            android:textColor="#E6FFFFFF"
+                            android:textSize="12sp" />
+                    </LinearLayout>
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="16dp"
+                        android:text="出示取件身份码"
+                        android:textColor="@color/text_main"
+                        android:textSize="15sp"
+                        android:textStyle="bold" />
+
+                    <LinearLayout
+                        android:id="@+id/listPickupCodeEntries"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="8dp"
+                        android:orientation="vertical" />
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="12dp"
+                        android:text="查看待取"
+                        android:textColor="@color/text_main"
+                        android:textSize="15sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="2dp"
+                        android:text="先确认有没有包裹，再前往驿站取件。"
+                        android:textColor="@color/text_sub"
+                        android:textSize="12sp" />
+
+                    <LinearLayout
+                        android:id="@+id/listPickupPendingEntries"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="8dp"
+                        android:orientation="vertical" />
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="12dp"
+                        android:text="添加到桌面"
+                        android:textColor="@color/text_main"
+                        android:textSize="15sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="2dp"
+                        android:text="添加后不必进入应用，桌面点击一次即可跳转。"
+                        android:textColor="@color/text_sub"
+                        android:textSize="12sp" />
+
+                    <LinearLayout
+                        android:id="@+id/rowPickupPinPrimary"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="8dp"
+                        android:orientation="horizontal" />
+
+                    <LinearLayout
+                        android:id="@+id/rowPickupPinPending"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="8dp"
+                        android:orientation="horizontal" />
+
+                    <TextView
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="16dp"
+                        android:gravity="center"
+                        android:text="注：本模块借用自第三方快递取件方案，若知原作者请联系 cyq13815638187@gmail.com"
+                        android:textColor="@color/text_sub"
+                        android:textSize="11sp" />
                 </LinearLayout>
             </LinearLayout>
         </ScrollView>
@@ -2371,7 +2780,7 @@
                     android:id="@+id/tvWizardSub"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="完成后点右侧「下一步」进入掌上校园登录"
+                    android:text="完成后点右侧「下一步」进入电费充值登录"
                     android:textColor="@color/text_sub"
                     android:textSize="11sp" />
             </LinearLayout>

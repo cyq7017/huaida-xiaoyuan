@@ -11,8 +11,8 @@ android {
         applicationId = "cn.hygxy.campus"
         minSdk = 24
         targetSdk = 34
-        versionCode = 21
-        versionName = "2.3.2"
+        versionCode = 22
+        versionName = "3.0.0"
     }
 
     buildTypes {
