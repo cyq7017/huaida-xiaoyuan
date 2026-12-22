@@ -17,6 +17,7 @@ import android.net.Uri
 import android.net.http.SslError
 import android.os.Build
 import android.os.Bundle
+import android.os.CountDownTimer
 import android.os.Environment
 import android.os.Message
 import android.provider.MediaStore
@@ -120,9 +121,13 @@ class MainActivity : AppCompatActivity() {
     private var headlessScheduleSync = false
     private val scheduleSyncTimeoutRunnable = Runnable {
         if (headlessScheduleSync) {
+            val wasSilent = headlessScheduleSyncSilent
             headlessScheduleSync = false
+            headlessScheduleSyncSilent = false
             releaseHeadlessWeb(isCampus = false)
-            Toast.makeText(this, "后台同步课表超时，请确认官网账号已登录", Toast.LENGTH_LONG).show()
+            if (!wasSilent) {
+                Toast.makeText(this, "后台同步课表超时，请确认官网账号已登录", Toast.LENGTH_LONG).show()
+            }
         }
     }
     private var headlessEcardSync = false
@@ -139,6 +144,18 @@ class MainActivity : AppCompatActivity() {
     private var schedSwipeDownX = 0f
     private var schedSwipeDownY = 0f
     private var schedSwiped = false
+    private var privacyCountdownTimer: CountDownTimer? = null
+    private var preserveCampusSubPageOnce = false
+    private var skipPortalNavRefreshOnce = false
+    private var pendingScheduleAfterEdu = false
+    private var headlessScheduleSyncSilent = false
+    private val eduSyncTimeoutRunnable = Runnable {
+        if (eduDataAutoSync) {
+            eduDataAutoSync = false
+            releaseHeadlessWeb(isCampus = false)
+            maybeRunPendingScheduleAfterEdu()
+        }
+    }
     private val prefs by lazy { getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE) }
 
     private val pickScheduleImageLauncher = registerForActivityResult(
@@ -234,17 +251,12 @@ class MainActivity : AppCompatActivity() {
         renderTodayTab()
         renderScheduleGrid()
 
-        // 已登录直接进首页，绝不后台阻塞；首次未登录在当前原生页面弹窗输入账号密码
-        val alreadyLogged = prefs.getBoolean("wizard_done", false) ||
-            prefs.getString("sessionToken", "").orEmpty().isNotEmpty() ||
-            prefs.getBoolean("portal_logged", false)
+        // 首次使用先展示安全说明与使用责任书（5秒倒计时后可点「我已同意」），同意后再进入登录或每日/每周同步
         binding.bottomNav.selectedItemId = R.id.nav_today
-        if (!alreadyLogged) {
-            binding.root.post { startLoginWizard() }
+        if (!prefs.getBoolean("privacy_accepted", false)) {
+            binding.root.post { showPrivacyDisclaimerDialog() }
         } else {
-            if (!isSyncedToday("ecard") && prefs.getString("superapp_idToken", "").orEmpty().isNotEmpty()) {
-                refreshEcardDataAsync(silent = true)
-            }
+            proceedAfterPrivacyAccepted()
         }
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
@@ -267,6 +279,176 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         })
+    }
+
+    override fun onDestroy() {
+        privacyCountdownTimer?.cancel()
+        privacyCountdownTimer = null
+        binding.webPortal.removeCallbacks(eduSyncTimeoutRunnable)
+        super.onDestroy()
+    }
+
+    private fun proceedAfterPrivacyAccepted() {
+        val alreadyLogged = prefs.getBoolean("wizard_done", false) ||
+            prefs.getString("sessionToken", "").orEmpty().isNotEmpty() ||
+            prefs.getBoolean("portal_logged", false)
+        if (!alreadyLogged) {
+            binding.root.post { startLoginWizard() }
+        } else {
+            if (!isSyncedToday("ecard") && prefs.getString("superapp_idToken", "").orEmpty().isNotEmpty()) {
+                refreshEcardDataAsync(silent = true)
+            }
+            maybeRunAutoDailyWeeklySyncIfNeeded()
+        }
+    }
+
+    private fun maybeRunAutoDailyWeeklySyncIfNeeded() {
+        if (!prefs.getBoolean("privacy_accepted", false)) return
+        val acc = AccountManager.getActiveAccount(this)
+        val hasPortalReady = prefs.getBoolean("portal_logged", false) ||
+            (!acc?.portalUser.isNullOrBlank() && !acc?.portalPass.isNullOrBlank())
+        if (!hasPortalReady) return
+
+        val needExamToday = !isSyncedToday("edu") || prefs.getString("edu_exams_text", "").orEmpty().isBlank()
+        val needScheduleWeek = !isSyncedThisWeek("schedule") || ScheduleManager.getCourses(this).isEmpty()
+
+        when {
+            needExamToday && needScheduleWeek -> {
+                pendingScheduleAfterEdu = true
+                syncEduCenterHeadless(targetKind = "考试安排", force = false, silent = true)
+            }
+            needExamToday -> syncEduCenterHeadless(targetKind = "考试安排", force = false, silent = true)
+            needScheduleWeek -> syncScheduleHeadless(force = false, silent = true)
+        }
+    }
+
+    private fun showPrivacyDisclaimerDialog() {
+        privacyCountdownTimer?.cancel()
+        val density = resources.displayMetrics.density
+        val primary = AppThemePalette.fromId(prefs.getString("themeId", AppThemePalette.SKY_BLUE.id)).primaryColor
+
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding((20 * density).toInt(), (20 * density).toInt(), (20 * density).toInt(), (16 * density).toInt())
+            background = GradientDrawable().apply {
+                setColor(ContextCompat.getColor(this@MainActivity, R.color.card_bg))
+                setStroke((1 * density).toInt(), ContextCompat.getColor(this@MainActivity, R.color.card_stroke))
+                cornerRadius = 22f * density
+            }
+        }
+        card.addView(TextView(this).apply {
+            text = "安全说明与使用责任书"
+            textSize = 18f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_main))
+            setPadding(0, 0, 0, (10 * density).toInt())
+        })
+
+        val bodyTv = TextView(this).apply {
+            text = """
+                欢迎使用「淮大校园」！使用前请仔细阅读以下安全说明与使用责任条款：
+
+                1. 隐私与账号安全保障
+                本软件绝不会向任何开发者服务器或第三方平台上传、采集或共享您的学号、密码、Cookie、登录令牌、课程表、一卡通余额或宿舍电费信息。所有账号凭证与缓存数据均仅保存在您本机本地存储中，网络请求仅直连淮安大学官方门户、教务系统及官方电费充值平台。
+
+                2. 智能同步机制说明
+                为减轻校方服务器负担并保障响应速度，课程表默认每周自动刷新一次（您随时可在课表页或教务页手动强制刷新）；考试通知默认每日自动刷新一次。
+
+                3. 用户使用责任书
+                • 本软件仅提供校园信息便捷查询、课表通知辅助及官网快捷跳转服务，不代表学校官方发布渠道；各项业务数据与支付结果均以学校官网及官方收银台为准。
+                • 在线缴纳电费前，请务必仔细核对校区、楼栋、宿舍号及充值金额。因个人操作失误、填错寝室号、网络异常或官方系统维护造成的损失，由使用者自行承担责任。
+                • 请妥善保管个人校园账号密码，遵守国家法律法规及学校信息化管理规定，不得将本工具用于任何恶意并发请求或违规用途。
+
+                4. 功能致谢与声明
+                「快递取件」模块参考了网络开源分享方案（暂未联系上原作者；如有权益人看到，请联系 cyq13815638187@gmail.com 沟通或补充署名）。
+            """.trimIndent()
+            textSize = 13.5f
+            setLineSpacing(5f, 1.22f)
+            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_sub))
+        }
+        val sv = android.widget.ScrollView(this).apply {
+            overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+            isVerticalScrollBarEnabled = true
+            addView(bodyTv)
+        }
+        val maxBodyH = (resources.displayMetrics.heightPixels * 0.46f).toInt()
+        card.addView(sv, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, maxBodyH))
+
+        val dlg = AlertDialog.Builder(this).setView(card).create()
+        dlg.window?.setBackgroundDrawableResource(android.R.color.transparent)
+        dlg.setCancelable(false)
+        dlg.setCanceledOnTouchOutside(false)
+
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+            setPadding(0, (16 * density).toInt(), 0, 0)
+        }
+        val btnExit = TextView(this).apply {
+            text = "不同意并退出"
+            textSize = 13f
+            gravity = Gravity.CENTER
+            background = ContextCompat.getDrawable(this@MainActivity, R.drawable.bg_pill)
+            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_sub))
+            setPadding((16 * density).toInt(), (10 * density).toInt(), (16 * density).toInt(), (10 * density).toInt())
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                marginEnd = (10 * density).toInt()
+            }
+            setOnClickListener {
+                privacyCountdownTimer?.cancel()
+                dlg.dismiss()
+                finishAffinity()
+            }
+        }
+        val disabledBg = GradientDrawable().apply {
+            setColor(ColorUtils.setAlphaComponent(primary, 96))
+            cornerRadius = 14f * density
+        }
+        val enabledBg = GradientDrawable().apply {
+            setColor(primary)
+            cornerRadius = 14f * density
+        }
+        val btnAgree = TextView(this).apply {
+            text = "我已同意 (5s)"
+            textSize = 13f
+            setTypeface(null, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            background = disabledBg
+            isEnabled = false
+            isClickable = false
+            setPadding((20 * density).toInt(), (10 * density).toInt(), (20 * density).toInt(), (10 * density).toInt())
+        }
+        btnRow.addView(btnExit)
+        btnRow.addView(btnAgree)
+        card.addView(btnRow)
+
+        privacyCountdownTimer = object : CountDownTimer(5000L, 1000L) {
+            override fun onTick(millisUntilFinished: Long) {
+                val sec = ((millisUntilFinished + 999L) / 1000L).toInt().coerceAtLeast(1)
+                btnAgree.text = "我已同意 (${sec}s)"
+            }
+
+            override fun onFinish() {
+                btnAgree.text = "我已同意"
+                btnAgree.isEnabled = true
+                btnAgree.isClickable = true
+                btnAgree.background = enabledBg
+            }
+        }.start()
+
+        btnAgree.setOnClickListener {
+            if (!btnAgree.isEnabled) return@setOnClickListener
+            privacyCountdownTimer?.cancel()
+            prefs.edit().putBoolean("privacy_accepted", true).apply()
+            dlg.dismiss()
+            proceedAfterPrivacyAccepted()
+        }
+        dlg.setOnDismissListener {
+            privacyCountdownTimer?.cancel()
+            privacyCountdownTimer = null
+        }
+        dlg.show()
     }
 
     override fun onNewIntent(intent: android.content.Intent) {
@@ -323,14 +505,33 @@ class MainActivity : AppCompatActivity() {
             binding.layoutBrowser.visibility = View.VISIBLE
             binding.layoutBrowser.alpha = 1f
             binding.layoutBrowser.bringToFront()
-            if (browserShowCampus) {
-                binding.webCampus.onResume()
-                binding.webPortal.onPause()
-            } else {
+            val fromNavClick = !skipPortalNavRefreshOnce
+            skipPortalNavRefreshOnce = false
+            if (fromNavClick) {
+                browserShowCampus = false
+                binding.webPortal.visibility = View.VISIBLE
+                binding.webCampus.visibility = View.GONE
                 binding.webPortal.onResume()
                 binding.webCampus.onPause()
+                binding.btnWebSwitchEngine.text = "切到电费"
+                binding.btnWebGrabSchedule.visibility = View.VISIBLE
+                binding.tvWebTitle.text = "淮安大学 · 教务系统"
+                val curUrl = binding.webPortal.url.orEmpty()
+                if (curUrl.isBlank() || curUrl == "about:blank" || lastPortalLoadWasHeadless) {
+                    ensureBrowserLoaded(false)
+                } else {
+                    binding.webPortal.reload()
+                }
+            } else {
+                if (browserShowCampus) {
+                    binding.webCampus.onResume()
+                    binding.webPortal.onPause()
+                } else {
+                    binding.webPortal.onResume()
+                    binding.webCampus.onPause()
+                }
+                ensureBrowserLoaded(browserShowCampus)
             }
-            ensureBrowserLoaded(browserShowCampus)
         } else {
             if (!headlessCampusActive && !headlessPortalActive) {
                 binding.layoutBrowser.visibility = View.GONE
@@ -352,7 +553,13 @@ class MainActivity : AppCompatActivity() {
         if (tabId == R.id.nav_campus || tabId == R.id.nav_today) {
             refreshSessionStatusUi()
             if (tabId == R.id.nav_campus) {
-                showCampusSubPage(campusSubPage)
+                val targetSub = if (preserveCampusSubPageOnce) {
+                    preserveCampusSubPageOnce = false
+                    campusSubPage
+                } else {
+                    0
+                }
+                showCampusSubPage(targetSub)
             }
         }
     }
@@ -394,6 +601,7 @@ class MainActivity : AppCompatActivity() {
         } else {
             ensureBrowserLoaded(campusMode)
         }
+        skipPortalNavRefreshOnce = true
         if (binding.bottomNav.selectedItemId != R.id.nav_portal) {
             binding.bottomNav.selectedItemId = R.id.nav_portal
         } else {
@@ -922,6 +1130,9 @@ class MainActivity : AppCompatActivity() {
                                 binding.webPortal.postDelayed({
                                     if (!headlessScheduleSync && !headlessEcardSync && !morningRunAutoSync && !eduDataAutoSync) {
                                         releaseHeadlessWeb(isCampus = false)
+                                        if (currentTab != R.id.nav_portal) {
+                                            maybeRunAutoDailyWeeklySyncIfNeeded()
+                                        }
                                     }
                                 }, 2500)
                             }
@@ -1271,6 +1482,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun autoTriggerScheduleSyncIfEduPage(url: String) {
         if (url.contains("cas/login") || url.contains("sso/login")) return
+        if (!headlessScheduleSync && isSyncedThisWeek("schedule") && ScheduleManager.getCourses(this).isNotEmpty()) return
         val now = System.currentTimeMillis()
         if (now - lastAutoScheduleSyncMs < 12000L) return
 
@@ -1341,6 +1553,8 @@ class MainActivity : AppCompatActivity() {
                 binding.webPortal.removeCallbacks(portalLoginTimeoutRunnable)
                 binding.webPortal.removeCallbacks(scheduleSyncTimeoutRunnable)
                 binding.webPortal.removeCallbacks(ecardSyncTimeoutRunnable)
+                binding.webPortal.removeCallbacks(eduSyncTimeoutRunnable)
+                pendingScheduleAfterEdu = false
                 if (wasHeadlessOrVerifying) {
                     releaseHeadlessWeb(isCampus = false)
                 }
@@ -1422,20 +1636,25 @@ class MainActivity : AppCompatActivity() {
                         return@runOnUiThread
                     }
                     val wasHeadless = headlessScheduleSync
+                    val wasSilent = headlessScheduleSyncSilent
                     headlessScheduleSync = false
+                    headlessScheduleSyncSilent = false
                     binding.webPortal.removeCallbacks(scheduleSyncTimeoutRunnable)
                     ScheduleManager.saveCourses(this@MainActivity, result)
+                    markSyncedThisWeek("schedule")
                     renderScheduleGrid()
                     renderTodayTab()
                     if (CourseAlarmHelper.isEnabled(this@MainActivity)) {
                         binding.tvRemindStatus.text = CourseAlarmHelper.scheduleNextReminder(this@MainActivity)
                     }
                     val count = ScheduleManager.getCourses(this@MainActivity).size
-                    Toast.makeText(
-                        this@MainActivity,
-                        if (wasHeadless) "已在后台自动同步 $count 门全学期课程" else "已自动导入 $count 门课程（1-18周动态同步）",
-                        Toast.LENGTH_LONG
-                    ).show()
+                    if (!wasHeadless || !wasSilent) {
+                        Toast.makeText(
+                            this@MainActivity,
+                            if (wasHeadless) "已在后台自动同步 $count 门全学期课程" else "已自动导入 $count 门课程（1-18周动态同步）",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
                     if (wasHeadless) {
                         releaseHeadlessWeb(isCampus = false)
                     } else if (manual) {
@@ -1521,6 +1740,7 @@ class MainActivity : AppCompatActivity() {
         fun onEduExtraData(kind: String, text: String) {
             runOnUiThread {
                 eduDataAutoSync = false
+                binding.webPortal.removeCallbacks(eduSyncTimeoutRunnable)
                 android.util.Log.i("HygxyEdu", "$kind => ${text.take(260)}")
                 if (kind == "exam" && text.isNotBlank()) {
                     prefs.edit().putString("edu_exams_text", text).apply()
@@ -1532,6 +1752,7 @@ class MainActivity : AppCompatActivity() {
                 refreshEduCenterUiFromPrefs()
                 renderTodayTab()
                 releaseHeadlessWebViews()
+                maybeRunPendingScheduleAfterEdu()
             }
         }
     }
@@ -1911,7 +2132,7 @@ class MainActivity : AppCompatActivity() {
         )
         showRoundedChoiceDialog("导入 1-20 周动态课表", options) { which ->
             when (which) {
-                0 -> syncScheduleHeadless()
+                0 -> syncScheduleHeadless(force = true)
                 1 -> splitCurrentEduWebWithAi()
                 2 -> {
                     val cfg = AiScheduleImporter.getConfig(this)
@@ -1972,7 +2193,7 @@ class MainActivity : AppCompatActivity() {
                 .orEmpty()
             if (clean.length < 20) {
                 Toast.makeText(this, "当前未检测到网页课表，正在转为后台自动抓取全学期课表...", Toast.LENGTH_LONG).show()
-                syncScheduleHeadless()
+                syncScheduleHeadless(force = true)
                 return@evaluateJavascript
             }
             Toast.makeText(this, "正由 ${cfg.model}（低推理）划分全学期课表...", Toast.LENGTH_SHORT).show()
@@ -2123,7 +2344,6 @@ class MainActivity : AppCompatActivity() {
         }
         binding.quickElecPay.setOnClickListener {
             openElecNativePage()
-            binding.bottomNav.selectedItemId = R.id.nav_campus
         }
         binding.quickExamInfo.setOnClickListener {
             openEduNativePage(autoSyncKind = "考试安排")
@@ -3513,7 +3733,7 @@ class MainActivity : AppCompatActivity() {
             binding.bottomNav.selectedItemId = R.id.nav_schedule
         }
         binding.btnEduForceSyncSchedule.setOnClickListener {
-            syncScheduleHeadless()
+            syncScheduleHeadless(force = true)
         }
 
         binding.btnElecSetup.setOnClickListener { showElecAccountSetupDialog(afterSaveStartAuto = false) }
@@ -3548,7 +3768,7 @@ class MainActivity : AppCompatActivity() {
             openMorningRunNativePage(autoSync = false)
         }
         binding.btnEduSchedule.setOnClickListener {
-            syncScheduleHeadless()
+            syncScheduleHeadless(force = true)
         }
         binding.btnEduExam.setOnClickListener {
             syncEduCenterHeadless(targetKind = "考试安排", force = true)
@@ -3633,17 +3853,22 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun syncScheduleHeadless() {
+    private fun syncScheduleHeadless(force: Boolean = false, silent: Boolean = false) {
+        if (!force && isSyncedThisWeek("schedule") && ScheduleManager.getCourses(this).isNotEmpty()) {
+            if (!silent) Toast.makeText(this, "本周课表已同步，如需更新请手动抓取", Toast.LENGTH_SHORT).show()
+            return
+        }
         val acc = AccountManager.getActiveAccount(this)
         val hasPortalCreds = !acc?.portalUser.isNullOrBlank() && !acc?.portalPass.isNullOrBlank()
         if (!prefs.getBoolean("portal_logged", false) && !hasPortalCreds) {
-            showNativeLoginDialog(title = "登录学校官网后自动同步课表", focusCampus = false)
+            if (!silent) showNativeLoginDialog(title = "登录学校官网后自动同步课表", focusCampus = false)
             return
         }
         headlessScheduleSync = true
+        headlessScheduleSyncSilent = silent
         binding.webPortal.removeCallbacks(scheduleSyncTimeoutRunnable)
         binding.webPortal.postDelayed(scheduleSyncTimeoutRunnable, 28000L)
-        Toast.makeText(this, "正在后台静默抓取全学期课表...", Toast.LENGTH_SHORT).show()
+        if (!silent) Toast.makeText(this, "正在后台静默抓取全学期课表...", Toast.LENGTH_SHORT).show()
         activateHeadlessWeb(isCampus = false)
         val saved = prefs.getString("url_edu_schedule", "").orEmpty()
         val isValidVpnUrl = (saved.startsWith("https://vpn.hau.edu.cn/https/") ||
@@ -3696,6 +3921,38 @@ class MainActivity : AppCompatActivity() {
 
     private fun markSyncedToday(moduleKey: String) {
         prefs.edit().putString("sync_date_$moduleKey", todayTag()).apply()
+    }
+
+    private fun weekTag(): String {
+        val cal = Calendar.getInstance(Locale.CHINA).apply {
+            firstDayOfWeek = Calendar.MONDAY
+            minimalDaysInFirstWeek = 4
+        }
+        val year = cal.get(Calendar.YEAR)
+        val week = cal.get(Calendar.WEEK_OF_YEAR)
+        val month = cal.get(Calendar.MONTH)
+        val adjYear = if (month == Calendar.DECEMBER && week == 1) year + 1
+        else if (month == Calendar.JANUARY && week >= 52) year - 1
+        else year
+        return "$adjYear-W$week"
+    }
+
+    private fun isSyncedThisWeek(moduleKey: String): Boolean =
+        prefs.getString("sync_week_$moduleKey", "") == weekTag()
+
+    private fun markSyncedThisWeek(moduleKey: String) {
+        prefs.edit().putString("sync_week_$moduleKey", weekTag()).apply()
+    }
+
+    private fun maybeRunPendingScheduleAfterEdu() {
+        if (!pendingScheduleAfterEdu) return
+        pendingScheduleAfterEdu = false
+        if (currentTab == R.id.nav_portal) return
+        binding.webPortal.postDelayed({
+            if (!headlessScheduleSync && currentTab != R.id.nav_portal) {
+                syncScheduleHeadless(force = false, silent = true)
+            }
+        }, 350L)
     }
 
     private fun activateHeadlessWeb(isCampus: Boolean) {
@@ -3757,6 +4014,10 @@ class MainActivity : AppCompatActivity() {
 
     private fun openElecNativePage() {
         showCampusSubPage(1)
+        if (binding.bottomNav.selectedItemId != R.id.nav_campus) {
+            preserveCampusSubPageOnce = true
+            binding.bottomNav.selectedItemId = R.id.nav_campus
+        }
         val sess = prefs.getString("sessionToken", "").orEmpty()
         val acc = AccountManager.getActiveAccount(this)
         val hasCreds = !acc?.campusUser.isNullOrBlank() && !acc?.campusPass.isNullOrBlank()
@@ -3776,6 +4037,7 @@ class MainActivity : AppCompatActivity() {
     private fun openPickupNativePage() {
         showCampusSubPage(5)
         if (binding.bottomNav.selectedItemId != R.id.nav_campus) {
+            preserveCampusSubPageOnce = true
             binding.bottomNav.selectedItemId = R.id.nav_campus
         }
     }
@@ -3892,6 +4154,10 @@ class MainActivity : AppCompatActivity() {
 
     private fun openEcardNativePage() {
         showCampusSubPage(2)
+        if (binding.bottomNav.selectedItemId != R.id.nav_campus) {
+            preserveCampusSubPageOnce = true
+            binding.bottomNav.selectedItemId = R.id.nav_campus
+        }
         refreshEcardUiFromPrefs()
         if (!isSyncedToday("ecard") && prefs.getString("superapp_idToken", "").orEmpty().isNotEmpty()) {
             refreshEcardDataAsync(silent = true)
@@ -3958,6 +4224,7 @@ class MainActivity : AppCompatActivity() {
     private fun openEduNativePage(autoSyncKind: String?) {
         showCampusSubPage(4)
         if (binding.bottomNav.selectedItemId != R.id.nav_campus) {
+            preserveCampusSubPageOnce = true
             binding.bottomNav.selectedItemId = R.id.nav_campus
         }
         refreshEduCenterUiFromPrefs()
@@ -3976,15 +4243,16 @@ class MainActivity : AppCompatActivity() {
         binding.tvEduExamsList.text = examTxt.ifEmpty { "尚未拉取考试安排，点击「同步考试」或「手动刷新」读取真实考场数据" }
     }
 
-    private fun syncEduCenterHeadless(targetKind: String, force: Boolean) {
+    private fun syncEduCenterHeadless(targetKind: String, force: Boolean, silent: Boolean = false) {
         if (!force && isSyncedToday("edu") && prefs.getString("edu_exams_text", "").orEmpty().isNotEmpty()) {
             refreshEduCenterUiFromPrefs()
+            maybeRunPendingScheduleAfterEdu()
             return
         }
         eduDataAutoSync = true
         eduExamFormalCache = ""
         eduExamQuizCache = ""
-        Toast.makeText(this, "正在同步正式考试与随堂考试...", Toast.LENGTH_SHORT).show()
+        if (!silent) Toast.makeText(this, "正在同步正式考试与随堂考试...", Toast.LENGTH_SHORT).show()
         thread {
             try {
                 val res = PortalApiClient.fetchEduExamsNative()
@@ -3993,7 +4261,7 @@ class MainActivity : AppCompatActivity() {
                     val combined = "【考试安排查询】\n${res.formalText}\n\n【随堂考试查询】\n${res.quizText}"
                     runOnUiThread {
                         EduBridge().onEduExtraData("exam", combined)
-                        Toast.makeText(this, "已同步最新考试安排与随堂考试", Toast.LENGTH_SHORT).show()
+                        if (!silent) Toast.makeText(this, "已同步最新考试安排与随堂考试", Toast.LENGTH_SHORT).show()
                     }
                     return@thread
                 }
@@ -4001,6 +4269,15 @@ class MainActivity : AppCompatActivity() {
                 appendDebugTrace("HygxyEdu", "native err=${e.message}")
             }
             runOnUiThread {
+                val acc = AccountManager.getActiveAccount(this)
+                val hasPortalCreds = !acc?.portalUser.isNullOrBlank() && !acc?.portalPass.isNullOrBlank()
+                if (silent && !prefs.getBoolean("portal_logged", false) && !hasPortalCreds) {
+                    eduDataAutoSync = false
+                    maybeRunPendingScheduleAfterEdu()
+                    return@runOnUiThread
+                }
+                binding.webPortal.removeCallbacks(eduSyncTimeoutRunnable)
+                binding.webPortal.postDelayed(eduSyncTimeoutRunnable, 28000L)
                 activateHeadlessWeb(isCampus = false)
                 val savedEdu = prefs.getString("url_edu_home", "").orEmpty()
                 val entryUrl = when {
@@ -4018,8 +4295,12 @@ class MainActivity : AppCompatActivity() {
         if (!eduDataAutoSync && !url.contains("xsks") && !url.contains("xsMain") && !url.contains("jsxsd")) return
         if (retryCount > 24) {
             eduDataAutoSync = false
+            binding.webPortal.removeCallbacks(eduSyncTimeoutRunnable)
             if (eduExamFormalCache.isNotEmpty()) {
                 EduBridge().onEduExtraData("exam", "【考试安排查询】\n$eduExamFormalCache\n\n【随堂考试查询】\n（查询超时或暂未公布）")
+            } else {
+                releaseHeadlessWeb(isCampus = false)
+                maybeRunPendingScheduleAfterEdu()
             }
             return
         }
@@ -4154,6 +4435,7 @@ class MainActivity : AppCompatActivity() {
     private fun openMorningRunNativePage(autoSync: Boolean) {
         showCampusSubPage(3)
         if (binding.bottomNav.selectedItemId != R.id.nav_campus) {
+            preserveCampusSubPageOnce = true
             binding.bottomNav.selectedItemId = R.id.nav_campus
         }
         refreshMorningRunUiFromPrefs()
@@ -5412,6 +5694,7 @@ class MainActivity : AppCompatActivity() {
             .remove("ecard_records_text")
             .remove("edu_exams_text")
             .remove("sync_date_edu")
+            .remove("sync_week_schedule")
             .apply()
         ScheduleManager.clearCourses(this)
         renderSavedAccounts()
